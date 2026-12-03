@@ -1125,6 +1125,27 @@ bool NzOptimumLzDecoder::ParseNextFlush(std::vector<OptimumDecision>& out) {
                                  cands.empty() ? 0u : ((cur >= cands.back().src) ? (cur - cands.back().src)
                                                                                  : (cur + cap - cands.back().src)));
                 }
+                // A top whose source lies in [cur, cend) -- the long-range
+                // index answering from a past lap of the ring, the only
+                // candidate the tree's validity test does not screen -- is
+                // walked off (0x080703fc), as in -cO's parser: the length steps
+                // down one at a time, switching to the next candidate whenever
+                // that one still reaches it, until the source is outside that
+                // range or the length is down to the threshold. The shorter
+                // candidates under it still count.
+                if (!cands.empty() && cands.back().len > thrv &&
+                    cur <= cands.back().src && cands.back().src < cend) {
+                    std::size_t ci = cands.size() - 1u;
+                    std::uint32_t tl = cands[ci].len, ts = cands[ci].src;
+                    for (;;) {
+                        --tl;
+                        if (tl <= thrv) break;
+                        if (ci != 0u && tl <= cands[ci - 1u].len) { --ci; ts = cands[ci].src; }
+                        if (!(cur <= ts && ts < cend)) break;
+                    }
+                    cands.resize(ci + 1u);
+                    cands.back().len = tl;   // <= thrv: no top, as before
+                }
                 const std::uint32_t thr = thrv;
                 if (!cands.empty() && cands.back().len > thr) {
                     const std::uint32_t toplen = cands.back().len;
