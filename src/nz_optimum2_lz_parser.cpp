@@ -373,6 +373,14 @@ struct NzOptimum2LzDecoder::ParserState {
         }
         aoff[chunk] = static_cast<std::uint32_t>(aflat.size());
         alists = true;
+        // NZOPT_TRACE_ALIST=1: every position's list, "<ring position> <n> <len>/<source>..."
+        if (NZ_ENV("NZOPT_TRACE_ALIST")) {
+            for (std::uint32_t k = 0; k < chunk; ++k) {
+                std::fprintf(stderr, "%u %u", pos0 + k, aoff[k + 1u] - aoff[k]);
+                for (std::uint32_t e = aoff[k]; e < aoff[k + 1u]; ++e) std::fprintf(stderr, " %u/%u", aflat[e].len, aflat[e].src);
+                std::fprintf(stderr, "\n");
+            }
+        }
     }
 };
 

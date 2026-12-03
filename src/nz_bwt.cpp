@@ -1641,7 +1641,6 @@ void BwtEncodeBucket(const uint8_t* data, uint32_t cnt, uint32_t alloc, std::vec
 // `out`, or 0 when the payload would not be below `n`.
 uint32_t NzBwtEncodeInput(const uint8_t* bwt, uint32_t n, uint32_t cap, std::vector<uint8_t>& out,
                           unsigned threads, uint8_t* pool_in) {
-    if (threads > 1u) pool_in = nullptr;   // the image follows the serial layout only
     out.clear();
     if (n < 8u) return 0;
     if (cap < n * 5u + 0x41000u) return 0;
@@ -1703,6 +1702,25 @@ uint32_t NzBwtEncodeInput(const uint8_t* bwt, uint32_t n, uint32_t cap, std::vec
         }
     }
 
+    // Each bucket is coded in its own area of the pool: the first at the
+    // block's start, each next one `alloc` bytes after the one before (an empty
+    // bucket takes no room). FUN_0806c350 moves the buckets there from the L
+    // column, last bucket first (memmove, the areas overlap the column), and
+    // codes each in place. With one bucket (every serial run) the area IS the
+    // block's start and nothing moves.
+    uint32_t area_off[256] = {0};
+    {
+        uint32_t a = 0;
+        for (uint32_t c = 0; c < 256u; ++c) { area_off[c] = a; a += alloc[c]; }
+    }
+    if (pool_in != nullptr) {
+        uint32_t end = n;
+        for (int c = 255; c >= 0; --c) {
+            if (count[c] == 0u) continue;
+            end -= count[c];
+            if (area_off[c] != end) std::memmove(pool_in + area_off[c], pool_in + end, count[c]);
+        }
+    }
     std::vector<uint8_t> streams, stream;
     uint32_t coded[256] = {0};                      // 0 = stored raw
     const uint8_t* src = bwt;
@@ -1711,7 +1729,7 @@ uint32_t NzBwtEncodeInput(const uint8_t* bwt, uint32_t n, uint32_t cap, std::vec
         if (cnt == 0u) continue;
         const uint8_t* data = src;
         src += cnt;
-        BwtEncodeBucket(data, cnt, alloc[c], stream, pool_in);
+        BwtEncodeBucket(data, cnt, alloc[c], stream, pool_in != nullptr ? pool_in + area_off[c] : nullptr);
         if (stream.empty()) { streams.insert(streams.end(), data, data + cnt); continue; }
         coded[c] = (uint32_t)stream.size();
         streams.insert(streams.end(), stream.begin(), stream.end());

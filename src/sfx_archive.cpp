@@ -13825,13 +13825,12 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
         const std::uint32_t n = feeder.Len();
         const bool first_block = !feeder.pool_used;
         feeder.pool_used = true;
-        // Quirk 72: the image of the original's pool. It is exact for serial
-        // runs; with more threads the BWT and the bucket coder lay their
-        // scratch out per job, which the image does not follow (it replays the
-        // serial layout of the BWT and none of the bucket coder's), but the
-        // reader, the passes, param14's own tables and the LZ finder's tree are
-        // still where the original has them -- corpus 292/293 -> 294 at -t2/-t8.
-        // NZOPT_SHADOW_SERIAL=1 keeps it to serial runs.
+        // Quirk 72: the image of the original's pool. Above one thread the
+        // bucket coder spreads its buckets over the whole pool (one area per
+        // bucket, `alloc` apart -- the second lands ~40 MB in at 16 MB blocks,
+        // on the -cO finder's tree), which the image replays; the BWT is still
+        // replayed in its serial layout. NZOPT_SHADOW_SERIAL=1 keeps the image
+        // to serial runs.
         if (!feeder.shadow_init) {
             feeder.shadow_init = true;
             if ((nzr::opt_enc::EngineThreads() <= 1u || NZ_ENV("NZOPT_SHADOW_SERIAL") == nullptr) &&
@@ -13848,6 +13847,7 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
             // FUN_0808f7c0 reads every block into the lower buffer, `in`.
             shadow->Write(0, src, feeder.wrote);
             shadow->alt_is_in = false;
+            shadow->DumpIf("blk");
         }
         // The stream offset of THIS block: the span the audio probe opens is
         // measured in stream coordinates, so it has to advance on every block,
