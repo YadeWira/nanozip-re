@@ -2265,6 +2265,20 @@ uint32_t P14Encoder::Run(uint8_t* out, uint32_t out_cap, uint8_t* side, uint32_t
             const uint32_t tag = v & tag_mask;
             const uint32_t h = P14Hash(v) & hash_mask;
             uint32_t link = head[h];
+            // NZOPT_P14_FIRSTREAD=<file>: log every head slot read before this
+            // pass wrote it (the leftovers quirk 72 is about): slot, pos, the
+            // word read, whether its tag passes. Dev only.
+            static const char* const fr_env = NZ_ENV("NZOPT_P14_FIRSTREAD");
+            if (fr_env != nullptr) {
+                static FILE* fr = std::fopen(fr_env, "w");
+                static std::vector<uint8_t> seen;
+                if (seen.size() != (size_t)hash_mask + 1u) seen.assign((size_t)hash_mask + 1u, 0);
+                if (!seen[h]) {
+                    seen[h] = 1;
+                    if (fr) std::fprintf(fr, "%u %u %08x %d %d\n", h, pos, link,
+                                         (int)(tag == (link & tag_mask)), (int)((link & off_mask) < pos));
+                }
+            }
             head[h] = pos | tag;
             chain[pos & chain_mask] = link;
 
@@ -2662,7 +2676,9 @@ uint32_t NzBwtParam14Encode(const uint8_t* in, uint32_t n,
                             std::vector<uint8_t>* out,
                             std::vector<uint8_t>* side,
                             uint32_t side_cap,
-                            uint32_t* arena, std::size_t arena_words) {
+                            uint32_t* arena, std::size_t arena_words,
+                            const uint8_t* pre, std::size_t pre_len,
+                            std::size_t pre_off) {
     out->clear();
     side->clear();
     if (in == nullptr || n < 0x80u || stats.size() < 0x40000u) return 0;
@@ -2722,6 +2738,27 @@ uint32_t NzBwtParam14Encode(const uint8_t* in, uint32_t n,
         e.head = e.own.data();
         e.chain = e.own.data() + (std::size_t)e.hash_mask + 1u;
         std::fill(e.head, e.head + (std::size_t)e.hash_mask + 1u, 0xffffffffu);
+        // `pre`: what the reference's memory under the tables holds, as a byte
+        // image starting `pre_off` bytes into them; everything else ZERO, as
+        // it is in memory nothing has written yet (quirk 72).
+        if (pre != nullptr) {
+            std::fill(e.own.begin(), e.own.end(), 0u);
+            uint8_t* t = reinterpret_cast<uint8_t*>(e.own.data());
+            const std::size_t tb = need * 4u;
+            if (pre_off < tb) std::memcpy(t + pre_off, pre, std::min(pre_len, tb - pre_off));
+        }
+        // NZOPT_P14_LOAD=<prefix>: load head+chain from <prefix><k>.bin for the
+        // k-th call (a GDB dump of the reference's tables at FUN_080b9990's
+        // entry; quirk 72 work). Inert unless set.
+        if (const char* p14_load = NZ_ENV("NZOPT_P14_LOAD")) {
+            static int p14_call = 0;
+            const std::string f = std::string(p14_load) + std::to_string(p14_call++) + ".bin";
+            if (FILE* fp = std::fopen(f.c_str(), "rb")) {
+                const std::size_t got = std::fread(e.own.data(), 4, need, fp);
+                std::fclose(fp);
+                std::fprintf(stderr, "P14LOAD %s: %zu of %zu words\n", f.c_str(), got, need);
+            }
+        }
     }
     e.budget = 0;
 

@@ -126,4 +126,6 @@ uint32_t NzBwtParam14Encode(const uint8_t* in, uint32_t n,
                             std::vector<uint8_t>* out,
                             std::vector<uint8_t>* side,
                             uint32_t side_cap = 0x80000u,
-                            uint32_t* arena = nullptr, std::size_t arena_words = 0);
+                            uint32_t* arena = nullptr, std::size_t arena_words = 0,
+                            const uint8_t* pre = nullptr, std::size_t pre_len = 0,
+                            std::size_t pre_off = 0);

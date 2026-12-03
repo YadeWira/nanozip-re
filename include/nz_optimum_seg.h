@@ -107,6 +107,9 @@ struct CoBlockFeeder {
     // in it at that point, so param1's first probes (data[-1], data[-2], ...)
     // read the reversed head of the last BWT block -- zeros before the first.
     std::uint8_t front[1024] = {};
+    // The codec's memory pool (block buffer and the scratch behind it) is
+    // fresh -- all zero -- until the first block has been coded (quirk 72).
+    bool pool_used = false;
 };
 // What the BWT's circular wrap leaves in `front` after coding `in` (the block
 // as handed to the transform, n bytes): the block reversed, the forward copy,

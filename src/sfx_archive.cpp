@@ -13818,6 +13818,8 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
     while (feeder.Next(block_size, final)) {
         const std::uint8_t* src = feeder.Data();
         const std::uint32_t n = feeder.Len();
+        const bool first_block = !feeder.pool_used;
+        feeder.pool_used = true;
         // The stream offset of THIS block: the span the audio probe opens is
         // measured in stream coordinates, so it has to advance on every block,
         // audio or not.
@@ -14221,10 +14223,29 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
                 // would lend has itself already diverged -- the two passes feed
                 // each other, so a half-right layout is worse than none.
                 static const bool p14_arena = (NZ_ENV("NZOPT_P14_ARENA") != nullptr);
+                // Quirk 72 on a FRESH pool (the stream's first block): the
+                // reference carves its tables at block buffer + 2n out of a pool
+                // nothing has written yet, so they read ZERO -- a zero head
+                // entry is "position 0, tag 0", which passes the tag test on
+                // zero-heavy data -- except where they overlap the stage buffer
+                // at block_size + 0x80, which holds this pass's own input
+                // (GDB dumps of FUN_080b9990's tables, FUNCLOCK.EXE: loading
+                // them made the archive identical; corpus 290 -> 292).
+                // NZOPT_P14_SHADOW=0 turns it off (the ~0 fill below).
+                static const bool p14_shadow = [] {
+                    const char* e = NZ_ENV("NZOPT_P14_SHADOW");
+                    return e == nullptr || e[0] != '0';
+                }();
+                const bool use_pre = p14_shadow && !p14_arena && first_block;
+                const std::size_t head_off = (2u * static_cast<std::size_t>(m) + 3u) & ~static_cast<std::size_t>(3u);
+                const std::size_t stage_off = static_cast<std::size_t>(block_size) + 0x80u;
+                const bool pre_in = use_pre && stage_off >= head_off;
                 const std::uint32_t r = NzBwtParam14Encode(
                     p14src, m, stats, &p14buf, &p14side, 0x80000u,
                     p14_arena ? co.ParserArena() : nullptr,
-                    p14_arena ? co.ParserArenaWords() : 0u);
+                    p14_arena ? co.ParserArenaWords() : 0u,
+                    use_pre ? p14src : nullptr, pre_in ? m : 0u,
+                    pre_in ? stage_off - head_off : 0u);
                 if (r != 0u) { p14_on = true; lz_in = p14buf.data(); m = r; }
             } else {
                 co.FeedWindow(blk, blk_len);
@@ -14234,6 +14255,15 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
                 std::fprintf(stderr, "[STG2] m=%u p15=%d p14=%d\n", m, (int)p15_on, (int)p14_on);
             std::vector<std::uint8_t> bwt(m + 4u);
             const std::uint32_t primary = NzBwtTransform(lz_in, m, bwt.data());
+            // NZOPT_DUMP_BWT=<prefix> (quirk 72 work): each BWT block's input
+            // and L column, <prefix>.<k>.in / .L, k counting the stream's blocks.
+            if (const char* dbw = NZ_ENV("NZOPT_DUMP_BWT")) {
+                static int dbk = 0;
+                const std::string b = std::string(dbw) + "." + std::to_string(dbk++);
+                if (FILE* f = std::fopen((b + ".in").c_str(), "wb")) { std::fwrite(lz_in, 1, m, f); std::fclose(f); }
+                if (FILE* f = std::fopen((b + ".L").c_str(), "wb")) { std::fwrite(bwt.data(), 1, m, f); std::fclose(f); }
+                std::fprintf(stderr, "[DUMPBWT] %s m=%u primary=%u\n", b.c_str(), m, primary);
+            }
             // The reference sorts this block in the codec's block buffer and wraps
             // it around that buffer on the way: what is left in front of it is
             // what the next blocks' param1 reads behind their first byte.
