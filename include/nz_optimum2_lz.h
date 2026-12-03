@@ -235,6 +235,9 @@ public:
     // does.
     std::uint32_t* ParserArena();
     std::size_t ParserArenaWords() const;
+    // Quirk 72: run the finder's tree in `p` (the codec pool image's slice at
+    // in + 2 * block + 0x100) instead of memory of its own.
+    void SetParserTreeMemory(std::uint32_t* p, std::size_t words);
     const std::uint32_t* LongRangeTable() const;
     std::uint32_t LongRangeMask() const;
 
@@ -251,6 +254,9 @@ public:
 
 
 private:
+    std::uint32_t* tree_ext_ = nullptr;
+    std::size_t tree_ext_words_ = 0;
+
     struct Ring {
         std::uint32_t capacity = 0;
         nz::CallocVec storage;              // capacity + 512 bytes; logical

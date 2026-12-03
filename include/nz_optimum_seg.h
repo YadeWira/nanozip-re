@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <vector>
 #include <functional>
+#include "nz_pool_shadow.h"
 
 namespace nzr::opt_enc {
 
@@ -110,6 +111,12 @@ struct CoBlockFeeder {
     // The codec's memory pool (block buffer and the scratch behind it) is
     // fresh -- all zero -- until the first block has been coded (quirk 72).
     bool pool_used = false;
+    // What Next() wrote into the block buffer this time: dst[0, wrote), the
+    // reader's FUN_080aee40 copies -- the same bytes land at the pool's `in`.
+    std::uint32_t wrote = 0;
+    // Quirk 72: the image of the original's pool (serial runs only).
+    PoolShadow shadow;
+    bool shadow_init = false;
 };
 // What the BWT's circular wrap leaves in `front` after coding `in` (the block
 // as handed to the transform, n bytes): the block reversed, the forward copy,

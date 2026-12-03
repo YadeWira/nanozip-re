@@ -40,6 +40,7 @@ set(RECON_SOURCES
     src/nz_tt_chess.cpp
     src/nz_postfilter.cpp
     src/nz_bwt.cpp
+    src/nz_pool_shadow.cpp
     src/nz_audio.cpp
     src/nz_exefilter.cpp
     src/nz_texttransform_num.cpp

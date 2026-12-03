@@ -13770,6 +13770,11 @@ static bool BlockReadBackWanted(const CliOptions& options) {
     return options.command == Command::kSimulate || NZ_ENV("NZ_NO_SELFCHECK") != nullptr;
 }
 
+// Quirk 72: does [in + off, in + off + len) lie inside the pool image?
+static bool PoolShadowFits(const nzr::opt_enc::PoolShadow& sh, std::size_t off, std::size_t len) {
+    return nzr::opt_enc::PoolShadow::kIn + static_cast<std::uint64_t>(off) + len <= sh.Size();
+}
+
 template <class Engine>
 static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& exe_enc,
                                  nzr::opt_enc::CoBlockFeeder& feeder, std::uint32_t block_size,
@@ -13820,6 +13825,30 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
         const std::uint32_t n = feeder.Len();
         const bool first_block = !feeder.pool_used;
         feeder.pool_used = true;
+        // Quirk 72: the image of the original's pool. It is exact for serial
+        // runs; with more threads the BWT and the bucket coder lay their
+        // scratch out per job, which the image does not follow (it replays the
+        // serial layout of the BWT and none of the bucket coder's), but the
+        // reader, the passes, param14's own tables and the LZ finder's tree are
+        // still where the original has them -- corpus 292/293 -> 294 at -t2/-t8.
+        // NZOPT_SHADOW_SERIAL=1 keeps it to serial runs.
+        if (!feeder.shadow_init) {
+            feeder.shadow_init = true;
+            if ((nzr::opt_enc::EngineThreads() <= 1u || NZ_ENV("NZOPT_SHADOW_SERIAL") == nullptr) &&
+                NZ_ENV("NZOPT_P14_ARENA") == nullptr &&
+                feeder.shadow.Enable(block_size) && NZ_ENV("NZOPT_SHADOW_NOTREE") == nullptr) {
+                // vtable +0x28: the LZ finder's tree is the pool's
+                // [in + 2 * block + 0x100, + 3 * block).
+                co.SetParserTreeMemory(reinterpret_cast<std::uint32_t*>(feeder.shadow.In() + 2u * static_cast<std::size_t>(block_size) + 0x100u),
+                                       static_cast<std::size_t>(block_size) * 3u / 4u + 2u);
+            }
+        }
+        nzr::opt_enc::PoolShadow* const shadow = feeder.shadow.On() ? &feeder.shadow : nullptr;
+        if (shadow != nullptr) {
+            // FUN_0808f7c0 reads every block into the lower buffer, `in`.
+            shadow->Write(0, src, feeder.wrote);
+            shadow->alt_is_in = false;
+        }
         // The stream offset of THIS block: the span the audio probe opens is
         // measured in stream coordinates, so it has to advance on every block,
         // audio or not.
@@ -13850,6 +13879,7 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
                 exe_out = exe_buf.data();
                 exe_len = r;
                 exe_enc.Advance(n);
+                if (shadow != nullptr) shadow->TakePass(exe_buf.data(), r);
             } else {
                 exe_enc.Reset();
             }
@@ -13883,7 +13913,10 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
                 std::uint8_t* pb = tmp.data();
                 const std::uint32_t r = nzr::opt_enc::CoTextPipeline(mask, pa, n, pb, block_size + 0x40u,
                                                                      &applied, &tt2, &tt16, true, false);
-                if (r != 0u) { tt_on = true; lz_in = pa; m = r; }
+                if (r != 0u) {
+                    tt_on = true; lz_in = pa; m = r;
+                    if (shadow != nullptr) shadow->TakePass(pa, r);
+                }
             }
         }
 
@@ -14023,6 +14056,11 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
             if (nzr::opt_enc::NzOptimumParam1Encode(lz_in, m, &p1buf, &p1side, 0x1000u, feeder.front + 768)) {
                 p1_on = true;
                 lz_in = p1buf.data();
+                if (shadow != nullptr) shadow->TakePass(p1buf.data(), m);
+            } else if (shadow != nullptr && m > 0x107u && p1buf.size() >= m) {
+                // FUN_0806e7a0 has written its candidate to the alternate
+                // buffer before the driver turns it down.
+                shadow->Write(shadow->Alt(), p1buf.data(), m);
             }
         }
 
@@ -14040,7 +14078,11 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
             const std::uint32_t r = NzPostfilterParam2Encode(lz_in, m, p2buf.data(), m + 0x40u,
                                                              &side, nzr::opt_enc::kCoAuxStreamBytes);
             const std::uint32_t slack = ((m >> 7u) < 0x800u) ? (m >> 7u) : 0x800u;
+            // FUN_0808ff20 writes its output to the alternate buffer whether or
+            // not the driver keeps it.
+            if (shadow != nullptr && r != 0u) shadow->Write(shadow->Alt(), p2buf.data(), r);
             if (r != 0u && static_cast<std::uint64_t>(side.size()) + r < m - slack) {
+                if (shadow != nullptr) shadow->alt_is_in = !shadow->alt_is_in;
                 p2side = side;
                 p2_on = true;
                 lz_in = p2buf.data();
@@ -14068,6 +14110,9 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
             std::vector<typename OptimumDecisionOf<Engine>::type> our_dec;
             const char* const edp = NZ_ENV("NZOPT_DUMP_DEC");
             if (!co.EncodeBlockParsed(lz_in, m, payload, edp ? &our_dec : nullptr)) return false;
+            // vtable +0x24 writes the payload to the alternate buffer.
+            if (shadow != nullptr && !payload.empty() && payload.size() < m)
+                shadow->TakePass(payload.data(), payload.size());
             if (edp != nullptr) {
                 static int enc_blk = 0;
                 if (FILE* df = fopen(edp, "a")) {
@@ -14193,7 +14238,10 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
                         std::fprintf(stderr, "[P15ENC] call=%d n=%u -> r=%u side=%zu fill=%u scrolled=%d\n",
                                      call_no, blk_len, r15, p15side.size(), co.WindowFill(), (int)co.WindowScrolled());
                     }
-                    if (r15 != 0u) { p15_on = true; lz_in = p15buf.data(); m = r15; pre_p14 = lz_in; pre_p14_len = m; }
+                    if (r15 != 0u) {
+                        p15_on = true; lz_in = p15buf.data(); m = r15; pre_p14 = lz_in; pre_p14_len = m;
+                        if (shadow != nullptr) shadow->TakePass(p15buf.data(), r15);
+                    }
                 }
                 // vtable+0x0c: the window takes the block's ORIGINAL bytes, after
                 // param15 has looked and before anything else -- both engines.
@@ -14236,17 +14284,40 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
                     const char* e = NZ_ENV("NZOPT_P14_SHADOW");
                     return e == nullptr || e[0] != '0';
                 }();
-                const bool use_pre = p14_shadow && !p14_arena && first_block;
                 const std::size_t head_off = (2u * static_cast<std::size_t>(m) + 3u) & ~static_cast<std::size_t>(3u);
+                // With the pool image, param14's tables ARE the image at
+                // align4(in + 2n) (FUN_080bb3a0), and its output goes to in + n.
+                std::uint32_t* pool_tab = nullptr;
+                std::size_t pool_words = 0;
+                if (shadow != nullptr) {
+                    // FUN_0808da10: the block is copied to `in` first when the
+                    // last pass left it in the other buffer.
+                    shadow->Write(0, lz_in, m);
+                    shadow->alt_is_in = false;
+                    const std::uint32_t half = m >> 1u;
+                    const std::uint32_t hb = half ? (31u - static_cast<std::uint32_t>(__builtin_clz(half))) : 0u;
+                    const std::uint32_t bits = (hb + 1u > 0x14u) ? hb : 0x13u;
+                    const std::size_t need = (static_cast<std::size_t>(1) << bits) + (static_cast<std::size_t>(1) << (bits - 1u));
+                    if (PoolShadowFits(*shadow, head_off, need * 4u)) {
+                        pool_tab = reinterpret_cast<std::uint32_t*>(shadow->In() + head_off);
+                        pool_words = need;
+                        shadow->DumpIf("p14");
+                    }
+                }
+                const bool use_pre = p14_shadow && !p14_arena && first_block && pool_tab == nullptr;
                 const std::size_t stage_off = static_cast<std::size_t>(block_size) + 0x80u;
                 const bool pre_in = use_pre && stage_off >= head_off;
                 const std::uint32_t r = NzBwtParam14Encode(
                     p14src, m, stats, &p14buf, &p14side, 0x80000u,
-                    p14_arena ? co.ParserArena() : nullptr,
-                    p14_arena ? co.ParserArenaWords() : 0u,
+                    p14_arena ? co.ParserArena() : pool_tab,
+                    p14_arena ? co.ParserArenaWords() : pool_words,
                     use_pre ? p14src : nullptr, pre_in ? m : 0u,
-                    pre_in ? stage_off - head_off : 0u);
-                if (r != 0u) { p14_on = true; lz_in = p14buf.data(); m = r; }
+                    pre_in ? stage_off - head_off : 0u,
+                    pool_tab != nullptr ? shadow->In() + m : nullptr);
+                if (r != 0u) {
+                    p14_on = true; lz_in = p14buf.data(); m = r;
+                    if (pool_tab != nullptr) shadow->Write(0, shadow->In() + pre_p14_len, r);
+                }
             } else {
                 co.FeedWindow(blk, blk_len);
                 if (verifier != nullptr) verifier->FeedWindow(blk, blk_len);
@@ -14268,12 +14339,15 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
             // it around that buffer on the way: what is left in front of it is
             // what the next blocks' param1 reads behind their first byte.
             nzr::opt_enc::CoNoteBwtWrap(feeder.front, lz_in, m);
+            if (shadow != nullptr) shadow->Bwt(lz_in, m, bwt.data(), primary);
             // FUN_0806c350's capacity argument is `block_size * 5 + 0x100487`,
             // not a constant: the 0x600487 this used to pass is that formula
             // frozen at a 1 MB block. With a bigger block the bucket coder
             // refused outright (its own `cap < n * 5 + ...` guard) and the block
             // went out STORED -- a 1.9 MB .pbm the original codes 18x smaller.
-            const std::uint32_t psz = NzBwtEncodeInput(bwt.data(), m, block_size * 5u + 0x100487u, payload, nzr::opt_enc::EngineThreads());
+            const std::uint32_t psz = NzBwtEncodeInput(bwt.data(), m, block_size * 5u + 0x100487u, payload,
+                                                       nzr::opt_enc::EngineThreads(),
+                                                       shadow != nullptr ? shadow->In() : nullptr);
             if (psz == 0u) {
                 // STORED: the bucket coder could not get under the BWT string's
                 // own size, so the block carries it raw. param6 == 0, and then

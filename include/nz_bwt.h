@@ -35,8 +35,11 @@ uint32_t NzBwtTransform(const uint8_t* in, uint32_t n, uint8_t* out);
 // into the payload NzBwtDecodeInput reads. `cap` is the caller's room (the -co
 // trial gate passes 0x600487). Returns the payload size, or 0 when the payload
 // would not be below n (the original then stores the block).
+// `pool_in`: when non-null (serial only), the memory the original codes the
+// block in -- its pool at `in`, holding the BWT string -- is updated the way
+// FUN_0806c350/FUN_0806d370 leave it (quirk 72, see nz_pool_shadow.h).
 uint32_t NzBwtEncodeInput(const uint8_t* bwt, uint32_t n, uint32_t cap, std::vector<uint8_t>& out,
-                          unsigned threads = 1u);
+                          unsigned threads = 1u, uint8_t* pool_in = nullptr);
 // Threads used by the inverse BWT walk on large blocks (0 = hardware default).
 void NzBwtSetThreadCount(unsigned n);
 unsigned NzBwtGetThreadCount();   // what NzBwtSetThreadCount last set (0 = from the hardware)
@@ -128,4 +131,4 @@ uint32_t NzBwtParam14Encode(const uint8_t* in, uint32_t n,
                             uint32_t side_cap = 0x80000u,
                             uint32_t* arena = nullptr, std::size_t arena_words = 0,
                             const uint8_t* pre = nullptr, std::size_t pre_len = 0,
-                            std::size_t pre_off = 0);
+                            std::size_t pre_off = 0, uint8_t* pool_out = nullptr);

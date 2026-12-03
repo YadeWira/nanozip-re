@@ -316,6 +316,7 @@ bool CoBlockFeeder::Next(std::uint32_t block_size, bool final) {
             started = false;
             if (total == 0u) return false;       // the stream is over
             blk_len = total;
+            wrote = total;
             return true;
         }
         const std::uint32_t take = std::min<std::uint32_t>(budget, static_cast<std::uint32_t>(ring.size()));
@@ -338,6 +339,7 @@ bool CoBlockFeeder::Next(std::uint32_t block_size, bool final) {
         if (split < total) {                     // LAB_0808d355
             const std::uint32_t tail = total - split;
             started = false;
+            wrote = total;
             if (static_cast<std::size_t>(tail) + ring.size() > 0x100000u) {
                 blk_len = total;                 // no room to give it back: keep it whole
                 return true;
@@ -347,7 +349,7 @@ bool CoBlockFeeder::Next(std::uint32_t block_size, bool final) {
             return true;
         }
         budget -= take;
-        if (budget < 0x1001u) { started = false; blk_len = total; return true; }
+        if (budget < 0x1001u) { started = false; blk_len = total; wrote = total; return true; }
         started = true;                          // go back for more and extend this block
     }
 }

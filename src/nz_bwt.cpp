@@ -1506,7 +1506,9 @@ struct BwtRleSideEnc {
     }
 };
 
-uint32_t BwtRleCollapse(const uint8_t* in, uint32_t n, uint8_t* out, BwtRleSideEnc& side) {
+uint32_t BwtRleCollapse(const uint8_t* in, uint32_t n, uint8_t* out, BwtRleSideEnc& side,
+                        uint32_t* written = nullptr) {
+    if (written != nullptr) *written = 0;
     if (n == 0u) return 0;
     const uint8_t* p = in;
     const uint8_t* const end = in + n;
@@ -1532,21 +1534,56 @@ uint32_t BwtRleCollapse(const uint8_t* in, uint32_t n, uint8_t* out, BwtRleSideE
         prev = c;
     }
     side.enc.Flush();
+    if (written != nullptr) *written = (uint32_t)(o - out);
     if (side.enc.overflow) return 0;
     return (uint32_t)(o - out);
 }
 
+// Quirk 72: the original codes a bucket inside the codec's memory pool, and what
+// it leaves there is what param14's tables start from on a later block. `area`
+// is the bucket's place in the pool image (nullptr: no image). FUN_0806c1c0's
+// work array: one word per run of equal bytes, the position of the next run of
+// the same byte, 0xffffffff for the last one of each.
+void BwtPoolWorkArray(uint8_t* w, const uint8_t* body, uint32_t size) {
+    uint32_t last[256];
+    for (uint32_t c = 0; c < 256u; ++c) last[c] = 0xffffffffu;
+    uint32_t k = 0, prev = 0x100u;
+    for (uint32_t i = 0; i < size; ++i) {
+        const uint32_t c = body[i];
+        if (c == prev) continue;
+        prev = c;
+        if (last[c] != 0xffffffffu) std::memcpy(w + 4u * last[c], &i, 4);
+        last[c] = k++;
+    }
+    const uint32_t ff = 0xffffffffu;
+    for (uint32_t c = 0; c < 256u; ++c)
+        if (last[c] != 0xffffffffu) std::memcpy(w + 4u * last[c], &ff, 4);
+}
+
 // FUN_0806d370: one bucket's stream, or empty when the bucket is stored raw.
 // `alloc` is the room FUN_0806c350 gave the bucket.
-void BwtEncodeBucket(const uint8_t* data, uint32_t cnt, uint32_t alloc, std::vector<uint8_t>& stream) {
+void BwtEncodeBucket(const uint8_t* data, uint32_t cnt, uint32_t alloc, std::vector<uint8_t>& stream,
+                     uint8_t* area = nullptr) {
     stream.clear();
     if (cnt <= 8u) return;
     // the pre-pass: its side stream has `cnt` bytes of room
     std::vector<uint8_t> ppout(cnt + 8u), ppside(cnt + 8u);
     BwtRleSideEnc side(ppside.data(), ppside.data() + cnt);
-    uint32_t pp = BwtRleCollapse(data, cnt, ppout.data(), side);
+    uint32_t pp_written = 0;
+    uint32_t pp = BwtRleCollapse(data, cnt, ppout.data(), side, &pp_written);
     const uint32_t aux = (uint32_t)(side.enc.cur - ppside.data());
     const bool use_pp = (pp != 0u) && (aux + pp < cnt);
+    // FUN_0806d370: the pre-pass writes its output at area + cnt and its side
+    // stream at area + 2 cnt; when it is kept, the side goes to the front and
+    // the collapsed bytes right behind it.
+    if (area != nullptr) {
+        std::memcpy(area + cnt, ppout.data(), pp_written);
+        std::memcpy(area + 2u * (size_t)cnt, ppside.data(), aux);
+        if (use_pp) {
+            std::memmove(area, ppside.data(), aux);
+            std::memmove(area + aux, area + cnt, pp);
+        }
+    }
     const uint8_t* body = use_pp ? ppout.data() : data;
     const uint32_t size = use_pp ? pp : cnt;
     const uint32_t room = use_pp ? alloc - aux : alloc;
@@ -1563,6 +1600,17 @@ void BwtEncodeBucket(const uint8_t* data, uint32_t cnt, uint32_t alloc, std::vec
         asz = be.Encode(body, size, arith.data(), size, bits);
         bits.Flush();
         bsz = bits.Bytes();
+        if (area != nullptr) {
+            // FUN_0806cc70: the work array at align4(body + size + 0x400), the
+            // arithmetic coder's output from body + size (over the array's
+            // head), the bit writer behind a work array of `size` words.
+            uint8_t* const b0 = area + (use_pp ? aux : 0u);
+            const uintptr_t wa = ((uintptr_t)(b0 + size + 0x400u)) & ~(uintptr_t)3u;
+            uint8_t* const w = (uint8_t*)wa;
+            BwtPoolWorkArray(w, b0, size);
+            std::memcpy(b0 + size, arith.data(), asz);
+            std::memcpy(w + 4u * (size_t)size, bitsbuf.data(), bsz);
+        }
         ranked = (asz != 0u) && !bits.overflow && (asz + bsz + 0x200u < size);
         static const bool force = (NZ_ENV("NZOPT_BWTENC_FORCE") != nullptr);
         if (force && asz != 0u && !bits.overflow) ranked = true;
@@ -1582,6 +1630,7 @@ void BwtEncodeBucket(const uint8_t* data, uint32_t cnt, uint32_t alloc, std::vec
     }
     if (use_pp) PutTableVarint(stream, aux);
     PutTableVarint(stream, cnt - (use_pp ? pp : 0u));
+    if (area != nullptr) std::memcpy(area, stream.data(), stream.size());
 }
 
 }  // namespace
@@ -1591,7 +1640,8 @@ void BwtEncodeBucket(const uint8_t* data, uint32_t cnt, uint32_t alloc, std::vec
 // whose overflow makes a bucket fall back. Returns the payload size written to
 // `out`, or 0 when the payload would not be below `n`.
 uint32_t NzBwtEncodeInput(const uint8_t* bwt, uint32_t n, uint32_t cap, std::vector<uint8_t>& out,
-                          unsigned threads) {
+                          unsigned threads, uint8_t* pool_in) {
+    if (threads > 1u) pool_in = nullptr;   // the image follows the serial layout only
     out.clear();
     if (n < 8u) return 0;
     if (cap < n * 5u + 0x41000u) return 0;
@@ -1661,7 +1711,7 @@ uint32_t NzBwtEncodeInput(const uint8_t* bwt, uint32_t n, uint32_t cap, std::vec
         if (cnt == 0u) continue;
         const uint8_t* data = src;
         src += cnt;
-        BwtEncodeBucket(data, cnt, alloc[c], stream);
+        BwtEncodeBucket(data, cnt, alloc[c], stream, pool_in);
         if (stream.empty()) { streams.insert(streams.end(), data, data + cnt); continue; }
         coded[c] = (uint32_t)stream.size();
         streams.insert(streams.end(), stream.begin(), stream.end());
@@ -1684,7 +1734,14 @@ uint32_t NzBwtEncodeInput(const uint8_t* bwt, uint32_t n, uint32_t cap, std::vec
     }
     out.swap(streams);
     out.insert(out.end(), table.begin(), table.end());
-    if (out.size() >= n) { out.clear(); return 0; }
+    if (out.size() >= n) {
+        // FUN_0809a250 decodes the buckets back where they were coded: the L
+        // column is in place again (its scratch is not replayed).
+        if (pool_in != nullptr) std::memcpy(pool_in, bwt, n);
+        out.clear();
+        return 0;
+    }
+    if (pool_in != nullptr) std::memcpy(pool_in, out.data(), out.size());
     return (uint32_t)out.size();
 }
 
@@ -2218,6 +2275,7 @@ struct P14Encoder {
     }
 
     uint32_t Run(uint8_t* out, uint32_t out_cap, uint8_t* side, uint32_t side_limit);
+    uint32_t written = 0;   // bytes Run put in `out`, kept or not
 };
 
 }  // namespace
@@ -2272,7 +2330,12 @@ uint32_t P14Encoder::Run(uint8_t* out, uint32_t out_cap, uint8_t* side, uint32_t
             if (fr_env != nullptr) {
                 static FILE* fr = std::fopen(fr_env, "w");
                 static std::vector<uint8_t> seen;
-                if (seen.size() != (size_t)hash_mask + 1u) seen.assign((size_t)hash_mask + 1u, 0);
+                static uint32_t fr_last = 0xffffffffu;
+                if (seen.size() != (size_t)hash_mask + 1u || pos < fr_last) {
+                    seen.assign((size_t)hash_mask + 1u, 0);
+                    if (fr) std::fprintf(fr, "# call\n");
+                }
+                fr_last = pos;
                 if (!seen[h]) {
                     seen[h] = 1;
                     if (fr) std::fprintf(fr, "%u %u %08x %d %d\n", h, pos, link,
@@ -2461,6 +2524,7 @@ uint32_t P14Encoder::Run(uint8_t* out, uint32_t out_cap, uint8_t* side, uint32_t
         }
     }
 finish:
+    written = (uint32_t)(outp - out);
     enc.Flush();
     if (!(enc.cur < enc.end)) return 0;
     const uint32_t side_len = (uint32_t)(enc.cur - side);
@@ -2678,7 +2742,7 @@ uint32_t NzBwtParam14Encode(const uint8_t* in, uint32_t n,
                             uint32_t side_cap,
                             uint32_t* arena, std::size_t arena_words,
                             const uint8_t* pre, std::size_t pre_len,
-                            std::size_t pre_off) {
+                            std::size_t pre_off, uint8_t* pool_out) {
     out->clear();
     side->clear();
     if (in == nullptr || n < 0x80u || stats.size() < 0x40000u) return 0;
@@ -2768,6 +2832,9 @@ uint32_t NzBwtParam14Encode(const uint8_t* in, uint32_t n,
     side->assign(side_cap, 0);
     const uint32_t r = e.Run(out->data(), (uint32_t)out->size(),
                              side->data(), side_cap >> 1);
+    // The reference writes its output at in + n (FUN_080bb3a0) and copies it
+    // to the front only when it keeps it: those bytes stay in the pool either way.
+    if (pool_out != nullptr) std::memcpy(pool_out, out->data(), std::min<std::size_t>(e.written, out->size()));
     if (arena_dump != nullptr && arena != nullptr) {
         std::string f = std::string(arena_dump) + ".after";
         if (FILE* fp = std::fopen(f.c_str(), "wb")) { std::fwrite(arena, 4, arena_words, fp); std::fclose(fp); }

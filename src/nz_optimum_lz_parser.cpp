@@ -127,6 +127,11 @@ struct NzOptimumLzDecoder::ParserState {
     std::uint32_t shift = 0, winsize = 0, maskA = 0, headmask = 0;
     std::uint32_t treemask = 0, treesize = 0;
     std::vector<std::uint32_t> head, cache, tree;
+    // The tree's memory: `tree` itself, or -- quirk 72 -- the slice of the
+    // codec pool image the original hands the finder (vtable +0x28).
+    std::uint32_t* tp = nullptr;
+    std::uint32_t* ext = nullptr;
+    std::size_t ext_words = 0;
     // long-range rolling hash
     std::vector<std::uint32_t> lr;
     std::uint32_t lrmask = 0, lrhash = 0;
@@ -184,7 +189,12 @@ struct NzOptimumLzDecoder::ParserState {
         const std::uint32_t tsz = blocksize * 3u;
         treemask = ((1u << (BitLen1(tsz) + 1u)) - 1u) >> 2u;
         treesize = tsz >> 2u;
-        tree.assign(treesize + 2u, 0u);
+        if (ext != nullptr && ext_words >= static_cast<std::size_t>(treesize) + 2u) {
+            tp = ext;
+        } else {
+            tree.assign(treesize + 2u, 0u);
+            tp = tree.data();
+        }
         // FUN_08059b20 takes a bit count and allocates 2^bits slots. Read out of
         // the running binary at -m4m, BOTH finders -- the sampler's (window 1 MB)
         // and the parser's (window 64 KB) -- carry mask 0x7ffff, so the table is
@@ -277,14 +287,14 @@ struct NzOptimumLzDecoder::ParserState {
         head[hidx] = cur | (~maskA & w);
         std::uint32_t ti = (cur * 2u) & treemask;
         if (treesize <= ti) ti -= treesize;
-        std::uint32_t* gt = &tree[ti];        // the "greater" side link
-        std::uint32_t* ls = &tree[ti] + 1;    // the "less" side link
+        std::uint32_t* gt = &tp[ti];        // the "greater" side link
+        std::uint32_t* ls = &tp[ti] + 1;    // the "less" side link
         std::uint32_t lg = 0, ll = 0;         // matched prefix on each side
         while (chain != 0u && --depth != 0u) {
             const std::uint32_t cp = maskA & chain;
             if (cp >= winsize || !valid(cp)) break;
             std::uint32_t ci = (cp * 2u) & treemask;
-            std::uint32_t* ch = (ci < treesize) ? &tree[ci] : &tree[ci - treesize];
+            std::uint32_t* ch = (ci < treesize) ? &tp[ci] : &tp[ci - treesize];
             std::uint32_t k = std::min(lg, ll);
             std::uint32_t lim = (cp + maxlen <= winsize) ? maxlen : (winsize - cp);
             if (lim <= k) { *ls = ch[0]; *gt = ch[1]; return; }
@@ -660,7 +670,7 @@ void NzOptimumLzDecoder::RefreshMatchPrices(const OptimumDecision& d, std::uint3
 // whole window from position zero; otherwise it is inserted where it landed, split
 // in two when it wrapped past the ring end.
 void NzOptimumLzDecoder::EnableParser() {
-    if (!parser_) parser_ = std::make_shared<ParserState>();
+    if (!parser_) { parser_ = std::make_shared<ParserState>(); parser_->ext = tree_ext_; parser_->ext_words = tree_ext_words_; }
     parser_->Init(ring_.capacity, blocksize_);
 }
 
@@ -670,7 +680,7 @@ void NzOptimumLzDecoder::FeedFinder(std::uint32_t cursor_before, std::uint32_t l
     // so their re-parse sees the same window history the original's parser does.
     if (!parser_) {
         if (NZ_ENV("NZOPT_PARSECHK") == nullptr && NZ_ENV("NZOPT_RECODE") == nullptr) return;
-        parser_ = std::make_shared<ParserState>();
+        { parser_ = std::make_shared<ParserState>(); parser_->ext = tree_ext_; parser_->ext_words = tree_ext_words_; }
     }
     ParserState& F = *parser_;
     F.Init(ring_.capacity, blocksize_);
@@ -716,8 +726,8 @@ void NzOptimumLzDecoder::FeedFinder(std::uint32_t cursor_before, std::uint32_t l
 
 // The pieces the param15 ENCODER borrows from this engine: the ring it reads
 // its sources from and the long-range index the window feed maintains.
-std::uint32_t* NzOptimumLzDecoder::ParserArena() { return parser_ ? parser_->tree.data() : nullptr; }
-std::size_t NzOptimumLzDecoder::ParserArenaWords() const { return parser_ ? parser_->tree.size() : 0u; }
+std::uint32_t* NzOptimumLzDecoder::ParserArena() { return parser_ ? parser_->tp : nullptr; }
+std::size_t NzOptimumLzDecoder::ParserArenaWords() const { return parser_ ? (parser_->tp ? static_cast<std::size_t>(parser_->treesize) + 2u : 0u) : 0u; }
 
 const std::uint32_t* NzOptimumLzDecoder::LongRangeTable() const { return parser_ ? parser_->lr.data() : nullptr; }
 std::uint32_t NzOptimumLzDecoder::LongRangeMask() const { return parser_ ? parser_->lrmask : 0u; }
@@ -755,7 +765,7 @@ void NzOptimumLzDecoder::BeginChunk(std::uint32_t off, std::uint32_t len,
 }
 
 void NzOptimumLzDecoder::BeginParse(const std::uint8_t* data, std::uint32_t size) {
-    if (!parser_) parser_ = std::make_shared<ParserState>();
+    if (!parser_) { parser_ = std::make_shared<ParserState>(); parser_->ext = tree_ext_; parser_->ext_words = tree_ext_words_; }
     ParserState& F = *parser_;
     F.Init(ring_.capacity, blocksize_);
     F.block = data; F.src = data; F.size = size; F.consumed = 0;
@@ -1020,7 +1030,7 @@ bool NzOptimumLzDecoder::ParseNextFlush(std::vector<OptimumDecision>& out) {
                             if (FILE* f = std::fopen(path, "wb")) { std::fwrite(q, 1, nb, f); std::fclose(f); }
                         };
                         wr("head", F.head.data(), F.head.size() * 4u);
-                        wr("tree", F.tree.data(), F.tree.size() * 4u);
+                        wr("tree", F.tp, (static_cast<std::size_t>(F.treesize) + 2u) * 4u);
                         wr("cache", F.cache.data(), F.cache.size() * 4u);
                         wr("ring", base, ring_.storage.size());
                         wr("lr", F.lr.data(), F.lr.size() * 4u);
@@ -1308,7 +1318,7 @@ bool NzOptimumLzDecoder::ParseNextFlush(std::vector<OptimumDecision>& out) {
                     wr("state", mem, mem_.size());
                     wr("head", F.head.data(), F.head.size() * 4u);
                     wr("cache", F.cache.data(), F.cache.size() * 4u);
-                    wr("tree", F.tree.data(), F.tree.size() * 4u);
+                    wr("tree", F.tp, (static_cast<std::size_t>(F.treesize) + 2u) * 4u);
                     std::FILE* f = std::fopen((b + "/mine.meta").c_str(), "w");
                     if (f) { std::fprintf(f, "shift=%u maskA=%#x headmask=%#x treemask=%#x treesize=%u pos0=%u cur0=%u\n",
                                           F.shift, F.maskA, F.headmask, F.treemask, F.treesize, pos0, pos0 + emitted); std::fclose(f); }
@@ -1386,6 +1396,22 @@ bool NzOptimumLzDecoder::ParseBlock(const std::uint8_t* data, std::uint32_t size
     }
     ring_.cursor = parser_->pos0 + size;
     return true;
+}
+
+void NzOptimumLzDecoder::SetParserTreeMemory(std::uint32_t* p, std::size_t words) {
+    tree_ext_ = p;
+    tree_ext_words_ = words;
+    if (!parser_) return;   // applied when the finder is built
+    ParserState& F = *parser_;
+    if (F.ext == p) return;
+    F.ext = p;
+    F.ext_words = words;
+    if (F.ready && p != nullptr && words >= static_cast<std::size_t>(F.treesize) + 2u) {
+        std::memcpy(p, F.tp, (static_cast<std::size_t>(F.treesize) + 2u) * 4u);
+        F.tp = p;
+        F.tree.clear();
+        F.tree.shrink_to_fit();
+    }
 }
 
 }  // namespace optimum
