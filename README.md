@@ -44,7 +44,7 @@ its own `a` on the same inputs with the same switches (`-t1`) is the reference, 
 |---|---|
 | Synthetic fixtures, 12 × 8 codecs (`tests/native_only_v2.sh`) | 96/96 byte-exact (2026-09-23) |
 | Multi-file archives, 12 selectors × 9 shapes, trees + listings (`tests/multifile_v2.sh`); multi-block `-t1` attribute records (`tests/parity/multiblock_attrs.sh`) | 144/144 + 72/72; 105/105, the original's `l` mode shift reproduced ([quirk 76](docs/ORIGINAL_QUIRKS.md)) (2026-09-23) |
-| Release verification package: 87 `.nz` and 8 self-extracting `.exe` archives (all eight codecs, single- and multi-file, parallel containers, a `-co` archive with a stored LZ block), plus one whose stored name is not valid UTF-8, checked by content | 245/245 checks on each of the four v0.18.1 binaries, the Windows two on a real Windows 10 from inside the release zips, the 32-bit `.exe` also on a real Windows XP SP3 (2026-10-30) |
+| Release verification package: 87 `.nz` and 8 self-extracting `.exe` archives (all eight codecs, single- and multi-file, parallel containers, a `-co` archive with a stored LZ block), plus one whose stored name is not valid UTF-8, checked by content | 245/245 checks on each of the four v0.18.2-pre binaries, the Windows two on a real Windows 10 from inside the release zips, the 32-bit `.exe` also on a real Windows XP SP3 (2026-12-03) |
 | Real files: 61 × 8 codecs (`tests/real_corpus_sweep.sh`), 155 × 8, a stratified 3037 × 8, and 744 file × codec pairs of 20-300 MB | 488/488, 1240/1240, 24 272/24 272, and no open failure (2026-09-02 to 2026-09-05) |
 | One entry over 4 GB: a reporter's 4.6 GB `-cO` archive, and a 4.5 GB entry written by the original with each codec | all eight codecs `t` OK and extract byte-identically on a 64-bit build (v0.14.0-pre); a 32-bit build decodes the 4.6 GB archive too, checksum verified (v0.14.2-pre) |
 | Every checksum setting × 8 codecs × single and parallel containers (`tests/checksum_modes.sh`) | 240/240 (2026-09-23) |
@@ -62,7 +62,7 @@ its own `a` on the same inputs with the same switches (`-t1`) is the reference, 
 | Encode oracle (`tests/encode/oracle.sh`): all eight compressors; the `-s`, `-r`, `-sp`, `-x`, `-pN`, checksum and metadata switches; block and piece boundaries; empty, text, random, ELF, audio, image, CRLF, PGN and block-RLE inputs | 135/135 archives byte-identical, 135/135 read back by the other binary in both directions; consoles identical in 130 to 135 of 135 depending on the run (135 on 2026-09-24): extra progress redraws of ours, a different case each time |
 | 45 BMP/TGA/TIFF/PNM images | `-cn`, `-cF`, `-cD` 45/45 (v0.16.0-pre); `-cf`, `-cd`, `-cc` 45/45, `-co` 44/45, `-cO` 43/45 (2026-09-22) |
 | 127 mixed real files | `-co` 126/127, `-cO` 126/127, `-cc` 126/127 (2026-09-23) |
-| 294 corpus files at `-m4m`; 45 groups of four consecutive corpus files | `-co` 292, `-cO` 292, `-cc` 294, 0 declined; groups 45/44/45 of 45 (last measured at v0.15.2-pre) |
+| 294 corpus files at `-m4m`; 45 groups of four consecutive corpus files | `-co`, `-cO`, `-cc` 294 each at `-t1`, `-t2` and `-t8`, 0 declined (v0.18.2-pre, 2026-12-03; v0.18.1: `-co` 290/289/289, `-cO` 290/291/291); groups 45/44/45 of 45 (last measured at v0.15.2-pre) |
 | Multi-file archives of real size: five shapes, from two 3 MB files to an 18-file tree, × 8 codecs (`tests/encode/multifile_sizes.sh`) | 40/40 byte-identical at `-t1` and read by the original, which also reads the default-thread-count archives (2026-09-23) |
 | Above the automatic split (8 MB): `a -t4` of 20 MB × 8 codecs read back and extracted by the original, with its compressor count; `-t1 -p3`/`-p16` for `-co`/`-cO`/`-cc`; the original's `-cc -p12`/`-p16` read at `-t1` (`tests/encode/parallel_readback.sh`) | 16/16 (v0.17.0-pre: 6/16) (2026-09-23) |
 | Worker streams compressed on several threads (`tests/encode/parallel_determinism.sh`), the 7 compressing methods: `-p4 -t4` against `-p4 -t1` on a folder with empty, one-byte and unreadable files; the automatic split against a pool of one thread; repeated runs and runs under `MALLOC_PERTURB_`/`MALLOC_ARENA_MAX`; the self-check; and [quirk 56](docs/ORIGINAL_QUIRKS.md) for the 5 methods that run the dictionary transform, with the text in each of three streams or all, against the original's `-p3 -t1`, after one input per method has been shown to depend on the inheritance | 94/94; ThreadSanitizer found one race, a debug counter in the `-co`/`-cO` reader (fixed), and nothing after it; ASan + UBSan nothing, on the 7 methods (2026-09-24) |
@@ -103,8 +103,9 @@ Every extraction matched the source. The `-cn`, `-cf`, `-cF`, `-cD` and `-cc` ar
 original's bytes. The `-cd` one was not, at v0.17.0-pre: from an input of 132 087 808 bytes the `-cd`
 window rounds to 128 MB, and a window that size gives the original's match finder a second table the
 port did not have. Fixed in v0.17.1-pre: byte-identical from just below that size up to 328 MB. The
-`-co` and `-cO` archives differ from the original's; on a 16 MB fixture the difference is the last
-block only ([quirk 72](docs/ORIGINAL_QUIRKS.md), below), and on this one it has not been traced.
+`-co` and `-cO` archives differed from the original's here; this input has not been measured again since
+v0.18.2-pre, which reproduces the memory the original never clears between blocks ([quirk 72](docs/ORIGINAL_QUIRKS.md))
+and with it makes both 16 MB fixtures byte-identical at `-t1`.
 
 **With the default threads, where the input is split into worker streams, the compression itself is
 faster than the original's** (since v0.17.5-pre, which runs the streams at the same time). Same 128 MB,
