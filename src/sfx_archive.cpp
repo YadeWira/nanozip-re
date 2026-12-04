@@ -3949,7 +3949,11 @@ bool ParseLegacyParallelStreams(
             st.p1 = (csz >= 2u) ? bytes[p + 1u] : 0u;
             st.hasparams = true;
         } else if (ct == 10u && csz >= 4u) {
+            // 8 bytes in the original's archives: a slice of a file past 4 GiB
+            // has a high word (reading only the low 32 bits put those slices
+            // 4 GiB early in the output -- silent, the slice CRCs still pass)
             st.ooff = bytes.U32At(p);
+            if (csz >= 8u) st.ooff |= static_cast<std::uint64_t>(bytes.U32At(p + 4u)) << 32u;
             st.hasoff = true;
             // The offset belongs to the continued file part the table just
             // introduced: its FIRST entry (a stream resumes a big file first,
@@ -7341,10 +7345,9 @@ bool TryParseLegacyCnArchive(
                                 ArcPos tp = p; std::uint64_t v = 0;
                                 if (ReadLegacyVarint(bytes, &tp, p + csz, &v)) { s.osz = v; s.hassz = true; }
                             } else if (ct == 10u && csz >= 4u) {
-                                s.ooff = static_cast<std::uint32_t>(bytes[p]) |
-                                         (static_cast<std::uint32_t>(bytes[p + 1u]) << 8u) |
-                                         (static_cast<std::uint32_t>(bytes[p + 2u]) << 16u) |
-                                         (static_cast<std::uint32_t>(bytes[p + 3u]) << 24u);
+                                s.ooff = 0u;  // 8 bytes: past 4 GiB the high word counts
+                                for (unsigned k = 0; k < (csz >= 8u ? 8u : 4u); ++k)
+                                    s.ooff |= static_cast<std::uint64_t>(bytes[p + k]) << (8u * k);
                                 s.hasoff = true;
                             } else if (ct == 5u && csz == 4u) {
                                 s.cmode = ChecksumMode::kFletcher32;
@@ -7585,10 +7588,9 @@ bool TryParseLegacyCnArchive(
                                 s.p1 = (csz >= 2u) ? bytes[p + 1u] : 0u;
                                 s.hasparams = true;
                             } else if (ct == 10u && csz >= 4u) {
-                                s.ooff = static_cast<std::uint32_t>(bytes[p]) |
-                                         (static_cast<std::uint32_t>(bytes[p + 1u]) << 8u) |
-                                         (static_cast<std::uint32_t>(bytes[p + 2u]) << 16u) |
-                                         (static_cast<std::uint32_t>(bytes[p + 3u]) << 24u);
+                                s.ooff = 0u;  // 8 bytes: past 4 GiB the high word counts
+                                for (unsigned k = 0; k < (csz >= 8u ? 8u : 4u); ++k)
+                                    s.ooff |= static_cast<std::uint64_t>(bytes[p + k]) << (8u * k);
                                 s.hasoff = true;
                             } else if (ct == 5u && csz == 4u) {
                                 s.cmode = ChecksumMode::kFletcher32;
@@ -8131,10 +8133,9 @@ bool TryParseLegacyCnArchive(
                                 ArcPos tp = p; std::uint64_t v = 0;
                                 if (ReadLegacyVarint(bytes, &tp, p + csz, &v)) { s.osz = v; s.hassz = true; }
                             } else if (ct == 10u && csz >= 4u) {
-                                s.ooff = static_cast<std::uint32_t>(bytes[p]) |
-                                         (static_cast<std::uint32_t>(bytes[p + 1u]) << 8u) |
-                                         (static_cast<std::uint32_t>(bytes[p + 2u]) << 16u) |
-                                         (static_cast<std::uint32_t>(bytes[p + 3u]) << 24u);
+                                s.ooff = 0u;  // 8 bytes: past 4 GiB the high word counts
+                                for (unsigned k = 0; k < (csz >= 8u ? 8u : 4u); ++k)
+                                    s.ooff |= static_cast<std::uint64_t>(bytes[p + k]) << (8u * k);
                                 s.hasoff = true;
                             } else if (ct == 5u && csz == 4u) {
                                 s.cmode = ChecksumMode::kFletcher32;
