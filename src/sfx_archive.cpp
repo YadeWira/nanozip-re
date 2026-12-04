@@ -13125,6 +13125,9 @@ struct EncodeSource {
     // "Cannot open: <display>" and stores nothing (measured; an explicit
     // `b.bin` under -xb.bin, a chmod 000 file, both the same).
     bool ghost = false;
+    // -pN: the worker a 0-byte file belongs to when the split's own walk decided it
+    // (-1: by its offset, the default rule in LegacyWriteStoreStream).
+    int split_owner = -1;
 };
 
 // FUN_0804c930: the byte-float NEAREST to `size` (the encoded byte, 1-based
@@ -13428,7 +13431,7 @@ void LegacyEmitBlockMetadata(std::ostream& out, unsigned stream, const std::vect
                     const std::uint32_t m = src[i].mode & 0xfffu;
                     std::size_t run = 1u;
                     if (m < 0x200u) {
-                        while (i + run < to && (src[i + run].mode & 0xfffu) == m && (0x1000u + 0x200u * (run - 1u) + m) <= 0xfdffu) ++run;
+                        while (i + run < to && (src[i + run].mode & 0xfffu) == m && (0x1000u + 0x200u * (run - 1u) + m) <= 0xffffu) ++run;
                     }
                     const std::uint32_t v = (run == 1u) ? m : (0x1000u + 0x200u * (run - 2u) + m);
                     unsigned char b2[2] = {static_cast<unsigned char>(v), static_cast<unsigned char>(v >> 8)};
@@ -13555,7 +13558,7 @@ void LegacyEmitPieceMetadata(std::vector<unsigned char>& out, unsigned stream, c
                     const std::uint32_t m = src[pieces[i].src].mode & 0xfffu;
                     std::size_t run = 1u;
                     if (m < 0x200u)
-                        while (i + run < to && (src[pieces[i + run].src].mode & 0xfffu) == m && (0x1000u + 0x200u * (run - 1u) + m) <= 0xfdffu) ++run;
+                        while (i + run < to && (src[pieces[i + run].src].mode & 0xfffu) == m && (0x1000u + 0x200u * (run - 1u) + m) <= 0xffffu) ++run;
                     const std::uint32_t v = (run == 1u) ? m : (0x1000u + 0x200u * (run - 2u) + m);
                     unsigned char b2[2] = {static_cast<unsigned char>(v), static_cast<unsigned char>(v >> 8)};
                     need(pm, 2u); pm.b.insert(pm.b.end(), b2, b2 + 2);
@@ -15313,7 +15316,12 @@ bool LegacyWriteStoreStream(std::vector<unsigned char>& out, unsigned stream, co
         const std::uint64_t fb = start[i], fe = start[i] + src[i].size;
         // A 0-byte file at the very end of the stream (offset == total) is still
         // this stream's: the reader passes it when it runs out of bytes.
-        if (src[i].size == 0u) { if (fb >= begin && (fb < end || (last_stream && fb == end))) met.push_back({i, 0u, 0u, false}); continue; }
+        if (src[i].size == 0u) {
+            const bool mine = (src[i].split_owner >= 0) ? (static_cast<unsigned>(src[i].split_owner) == stream)
+                                                        : (fb >= begin && (fb < end || (last_stream && fb == end)));
+            if (mine) met.push_back({i, 0u, 0u, false});
+            continue;
+        }
         if (fe <= begin || fb >= end) continue;
         const std::uint64_t pb = std::max(fb, begin), pe = std::min(fe, end);
         if (pe <= pb) continue;
@@ -15360,6 +15368,7 @@ bool LegacyWriteStoreStream(std::vector<unsigned char>& out, unsigned stream, co
     std::size_t cur_met = 0; std::uint64_t cur_off = 0;   // reading cursor over `met`
     std::vector<unsigned char> block, iobuf(1u << 16u);
     std::vector<unsigned char> ahead;   // the reader thread's lead (codec.read_ahead), from ahead_off
+    std::deque<std::uint64_t> ahead_ends;   // stream offsets of the file ends the reader thread has passed
     std::size_t ahead_off = 0;
     LegacyFileChecksum ck(ckmode);
     // Ghosts and 0-byte files at the reading cursor: the ghost is reported, the
@@ -15405,14 +15414,16 @@ bool LegacyWriteStoreStream(std::vector<unsigned char>& out, unsigned stream, co
     // before a 65536-byte one share theirs). Each chunk is one DATA record of
     // 32 KB blocks; the store's unit is its window.
     // FUN_0805b020 reads 1 MB pieces with a 64 KB file-boundary rule; FUN_08065a40 (lzhd) with 16 KB
-    // ... and the optimum/CM family does not stop at a file boundary AT ALL: it
-    // fills its 1 MB piece across as many files as fit. Measured on the original
-    // with pairs of 0.1/0.2/0.3/0.5/0.7/0.9 MB, a 2 MB file followed by a 50 KB
-    // one, and the reverse: ONE filename table every time, where a 64 KB rule
-    // would have cut the piece at the first boundary. Using the lzhd bound here
-    // put each file in its own piece and every multi-file archive diverged from
-    // the original's at the first table.
-    const std::uint64_t piece_bound = codec.p0 >= 5u ? ~std::uint64_t{0}
+    // ... and the optimum/CM family's driver (FUN_0808d0b0) calls the same reader
+    // with min = 1: every read ends at the first file boundary once it holds
+    // anything, and the driver keeps issuing reads while its 1 MB buffer has more
+    // than 0x1000 bytes of room. So a piece still fills across many files (pairs
+    // of 0.1..0.9 MB give ONE filename table), but a file is never started by a
+    // read that already holds data, and none is started once room < 4097: with
+    // 3065 bytes left after a file, the original reads the next file later and
+    // announces it in a table of its own (g3/many, file 428). Filling the room
+    // across the boundary folded that file into the previous table.
+    const std::uint64_t piece_bound = codec.p0 >= 5u ? 1u
                                                      : (codec.p0 >= 3u ? 0x4000u : 0x10000u);
     // The optimum/CM family's block driver (FUN_0808d0b0) buffers the stream:
     // what a piece leaves under its 0xff000 threshold is not coded here but
@@ -15454,6 +15465,12 @@ bool LegacyWriteStoreStream(std::vector<unsigned char>& out, unsigned stream, co
     while (written < total || (total == 0u && written == 0u)) {
         block.clear();
         const std::size_t met_start = cur_met;   // the reader's first entry of this piece
+        // A piece that starts inside a file -- the previous read stopped at its
+        // 1 MB cap in the middle of one -- ends where that file ends: the reader
+        // finishes the file and hands it over on its own, with no table, and the
+        // next file opens a new piece (measured on the original, -cf/-cF/-cd:
+        // 30 x 34000 B, then 40000 + 30000 -> `T 1 MB | 11427 | T 30003`).
+        const bool started_mid = chunked && codec.p0 < 5u && cur_off != 0u;
         // The reader is asked for what fits in the codec's staging buffer, not
         // for a flat megabyte: FUN_0808d0b0 calls it with `0x100000 - held`, and
         // a file's metadata records are written where the read that finished it
@@ -15468,8 +15485,17 @@ bool LegacyWriteStoreStream(std::vector<unsigned char>& out, unsigned stream, co
         // then taken from its front; the metadata below follows the reader.
         const bool ra = chunked && codec.p0 >= 5u && codec.read_ahead > 0u;
         std::vector<unsigned char>& sink = ra ? ahead : block;
-        const std::uint64_t lim = ra ? std::min<std::uint64_t>(total - written, want + codec.read_ahead) + ahead_off : want;
+        // The reader thread keeps its R bytes (codec.read_ahead) ahead of what the
+        // driver has TAKEN: first it must hold the driver's read (up to `want`, cut
+        // at the first file end), then it refills to R past that read's end.
+        std::uint64_t lim = ra ? std::min<std::uint64_t>(total - written, want) + ahead_off : want;
+        // The reader THREAD fills its buffer across file boundaries (the tables it
+        // writes follow it); the 1-byte file-boundary stop applies to the block
+        // driver's reads FROM that buffer (the take below).
+        const std::uint64_t bound = ra ? ~std::uint64_t{0} : piece_bound;
+        for (int ph = 0;; ++ph) {
         while (sink.size() < lim && cur_met < met.size()) {
+            if (started_mid && cur_off == 0u && !sink.empty()) break;
             if (chunked && sink.size() > (ra ? ahead_off : 0u) && ((cur_off == 0u && ghost_budget == 0u) || budget_end)) {
                 // the reader decides at an entry boundary looking at the next NON-EMPTY
                 // entry (a ghost counts with its size): zero-length entries between a
@@ -15481,7 +15507,7 @@ bool LegacyWriteStoreStream(std::vector<unsigned char>& out, unsigned stream, co
                 while (nx < met.size() && met[nx].planned == 0u) ++nx;
                 const std::uint64_t next_len = (nx < met.size()) ? met[nx].planned : 0u;
                 const std::uint64_t last_len = (cur_off != 0u) ? met[cur_met].len : (cur_met > 0u) ? met[cur_met - 1u].len : 0u;
-                if (last_len >= piece_bound || next_len > piece_bound) break;
+                if ((last_len >= bound || next_len > bound) && !(codec.p0 >= 5u && nx == met.size())) break;
             }
             pass_empty();
             if (cur_met >= met.size()) break;
@@ -15503,17 +15529,28 @@ bool LegacyWriteStoreStream(std::vector<unsigned char>& out, unsigned stream, co
             sink.insert(sink.end(), iobuf.begin(), iobuf.begin() + static_cast<std::ptrdiff_t>(n));
             cur_off += n;
             if (cur_off == pc.len) {
+                if (ra) ahead_ends.push_back(written + (ahead.size() - ahead_off));
                 piece_ck[piece_of[cur_met]] = ck.Final();
                 piece_crc[piece_of[cur_met]] = pcrc.Final();
                 ++cur_met; cur_off = 0;
             }
             if (ghost_budget != 0u) { ghost_budget -= n; if (ghost_budget == 0u) budget_end = true; }
         }
+        if (!ra || ph == 1) break;
+        {
+            std::uint64_t t0 = std::min<std::uint64_t>(want, ahead.size() - ahead_off);
+            for (const std::uint64_t e : ahead_ends)
+                if (e > written) { t0 = std::min<std::uint64_t>(t0, e - written); break; }
+            lim = std::min<std::uint64_t>(total - written, t0 + codec.read_ahead) + ahead_off;
+        }
+        }
         budget_end = false;
         // where the reader is: past this piece by what it holds in advance
         const std::uint64_t read_end = written + (ra ? ahead.size() - ahead_off : block.size());
         if (ra) {
-            const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(want, ahead.size() - ahead_off));
+            std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(want, ahead.size() - ahead_off));
+            while (!ahead_ends.empty() && ahead_ends.front() <= written) ahead_ends.pop_front();
+            if (!ahead_ends.empty() && ahead_ends.front() - written < take) take = static_cast<std::size_t>(ahead_ends.front() - written);
             block.assign(ahead.begin() + static_cast<std::ptrdiff_t>(ahead_off),
                          ahead.begin() + static_cast<std::ptrdiff_t>(ahead_off + take));
             ahead_off += take;
@@ -15533,7 +15570,10 @@ bool LegacyWriteStoreStream(std::vector<unsigned char>& out, unsigned stream, co
             while (nx < met.size() && met[nx].planned == 0u) ++nx;
             const std::uint64_t next_len = (nx < met.size()) ? met[nx].planned : 0u;
             const std::uint64_t last_len = (cur_met > 0u) ? met[cur_met - 1u].len : 0u;
-            if (!(last_len >= piece_bound || next_len > piece_bound)) pass_empty();
+            // (the optimum/CM family's 1-byte bound stops at every boundary, but
+            // zero-length entries at the END of the stream join the last piece:
+            // the original announces them in its last table, with no empty piece)
+            if (!started_mid && (!(last_len >= bound || next_len > bound) || (codec.p0 >= 5u && nx == met.size()))) pass_empty();
         }
         const std::uint64_t block_end = written + block.size();
         // pieces that start in this block (list order), and those that end in it
@@ -15986,6 +16026,16 @@ static bool RunWorkersConcurrently(unsigned workers, unsigned pool, const RangeO
     return !failed;
 }
 
+// FUN_0804de80: a "media" file by its name's three-letter extension.
+static bool IsMediaArchiveName(const std::string& n) {
+    if (n.size() <= 4u || n[n.size() - 4u] != '.') return false;
+    std::string ext = n.substr(n.size() - 3u);
+    // FUN_0804de80 compares the 4 bytes "ext\0" against the table at 0x8132500 with repz cmpsb: case-sensitive.
+    static const char* const kMedia[] = {"aif", "bmp", "pgm", "pnm", "ppm", "tga", "tif", "wav"};
+    for (const char* m : kMedia) if (ext == m) return true;
+    return false;
+}
+
 int RunAddStoreContainer(const CliOptions& options, std::vector<EncodeSource> sources, std::ostream& os,
                          const std::chrono::steady_clock::time_point& add_start, unsigned p0) {
     {
@@ -16308,10 +16358,57 @@ int RunAddStoreContainer(const CliOptions& options, std::vector<EncodeSource> so
 
     std::vector<std::uint64_t> start(sources.size(), 0u);
     { std::uint64_t pos = 0; for (std::size_t i = 0; i < sources.size(); ++i) { start[i] = pos; pos += sources[i].size; } }
+    // The split (FUN_0804f360, the loop at 0x08050122). Each worker but the last
+    // starts with need = per and a tolerance T = per >> 5 and walks the remaining
+    // list in order, taking every file that fits. The first one that does not
+    // (size F > need) is still taken whole when F <= need + T and need > F / 2
+    // -- the worker then ends a little long -- and so is a media file (by
+    // extension, FUN_0804de80) met before anything was taken. Otherwise the walk
+    // stops, and the file is cut only if F > T and it is not a media file: the
+    // worker gets its first `need` bytes as a slice (prepended to its list), the
+    // rest stays for the next worker. A file of T bytes or less is never cut: it
+    // goes whole to the next worker and this one ends short. The last worker
+    // takes everything left. So a stream is still one contiguous byte range of
+    // the input; only where the cuts fall differs from k * per. (Measured, -p2
+    // over 1.5 KB-20 KB straddlers and totals of 100-1000 KB, and the 3977-file
+    // -p4 tree: identical stream sizes.)
+    std::vector<std::uint64_t> cut(workers + 1u, 0u);
+    cut[workers] = total;
+    {
+        std::size_t i = 0;                 // head of the remaining list
+        std::uint64_t head_used = 0;       // bytes of sources[i] already given to earlier workers
+        std::uint64_t pos = 0;
+        for (unsigned k = 0; k + 1u < workers; ++k) {
+            std::uint64_t need = per;
+            const std::uint64_t tol = per >> 5u;
+            std::size_t taken = 0;
+            bool stopped = false;          // the walk ended on a file it did not take
+            if (need != 0u) {
+                while (i < sources.size()) {
+                    const std::uint64_t f = sources[i].size - head_used;
+                    if (need < f && (tol + need < f || need <= (f >> 1u))) {
+                        if (taken != 0u || !IsMediaArchiveName(sources[i].archive_name)) { stopped = true; break; }
+                    }
+                    const std::uint64_t t = std::min(f, need);   // a file taken whole past `need` ends the walk
+                    if (f == 0u && sources[i].size == 0u) sources[i].split_owner = static_cast<int>(k);
+                    pos += f; need -= t; ++taken; ++i; head_used = 0;
+                    if (need == 0u) break;
+                }
+            } else {
+                stopped = true;
+            }
+            if (stopped && need != 0u && i < sources.size()) {
+                const std::uint64_t f = sources[i].size - head_used;
+                if (f != 0u && tol < f && need < f && !IsMediaArchiveName(sources[i].archive_name)) {
+                    head_used += need; pos += need;
+                }
+            }
+            cut[k + 1u] = pos;
+        }
+    }
+    // A 0-byte file the walk did not reach keeps the offset rule.
     auto range_of = [&](unsigned k) -> std::pair<std::uint64_t, std::uint64_t> {
-        const std::uint64_t b = static_cast<std::uint64_t>(k) * per;
-        const std::uint64_t e = (k + 1u == workers) ? total : b + per;
-        return {b, e};
+        return {cut[k], cut[k + 1u]};
     };
     for (unsigned k = 0; k < workers; ++k) { const auto r = range_of(k); status.total[k] = r.second - r.first; }
     // The self-check follows each stream while it is written when its codec allows
