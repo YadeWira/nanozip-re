@@ -13,6 +13,7 @@
 #include <atomic>
 #include <memory>
 #include <thread>
+#include <mutex>
 
 namespace {
 
@@ -847,89 +848,162 @@ bool NzBwtUntransform(uint8_t* data, uint32_t data_size, uint32_t bwt_pos) {
 //
 // `T[n-1]` must be the unique smallest element (the sentinel).
 // ---------------------------------------------------------------------------
-template <typename C>
-static void SaIs(const C* T, uint32_t n, uint32_t sigma, uint32_t* SA) {
+// The top level's string: the block rotated to its smallest rotation, one byte
+// per symbol, with the sentinel (0, below every byte) read past its end -- so a
+// block that uses all 256 byte values needs no 16-bit copy.
+struct SentinelBytes {
+    const uint8_t* w;
+    uint32_t n;
+    uint32_t operator[](uint32_t i) const { return i < n ? (uint32_t)w[i] + 1u : 0u; }
+};
+
+template <typename A>
+static void SaIs(const A& T, uint32_t n, uint32_t sigma, uint32_t* SA) {
+    // The classic in-place layout (Nong's reference code): besides SA itself
+    // only the S/L types (one bit each) and one bucket table are allocated; the
+    // LMS list, the names and the reduced string all live in SA. Peak ~ 4n +
+    // n/8 + the bucket table, where the first version held six more n-sized
+    // arrays (~25 bytes per byte of block).
     const uint32_t kUnset = 0xffffffffu;
     if (n == 1u) { SA[0] = 0; return; }
     if (n == 2u) { SA[0] = 1u; SA[1] = 0; return; }
 
     // S-type: the suffix at i is smaller than the one at i+1.
-    std::vector<uint8_t> is_s(n);
-    is_s[n - 1u] = 1u;
-    for (uint32_t i = n - 1u; i-- > 0;)
-        is_s[i] = (T[i] < T[i + 1u] || (T[i] == T[i + 1u] && is_s[i + 1u] != 0u)) ? 1u : 0u;
-    const auto is_lms = [&](uint32_t i) { return i > 0u && is_s[i] != 0u && is_s[i - 1u] == 0u; };
-
-    // bucket c occupies [start[c], start[c+1])
-    std::vector<uint32_t> start(sigma + 1u, 0u), ptr(sigma + 1u);
-    for (uint32_t i = 0; i < n; ++i) ++start[T[i] + 1u];
-    for (uint32_t c = 1; c <= sigma; ++c) start[c] += start[c - 1u];
-
-    std::vector<uint32_t> lms;
-    for (uint32_t i = 1; i < n; ++i)
-        if (is_lms(i)) lms.push_back(i);
-
-    // Seed the LMS suffixes at the ends of their buckets, then induce the
-    // L-type suffixes left to right and the S-type ones right to left.
-    const auto induce = [&](const std::vector<uint32_t>& seeds) {
-        std::fill(SA, SA + n, kUnset);
-        for (uint32_t c = 0; c < sigma; ++c) ptr[c] = start[c + 1u];
-        for (uint32_t k = (uint32_t)seeds.size(); k-- > 0;) {
-            const uint32_t i = seeds[k];
-            SA[--ptr[T[i]]] = i;
+    std::vector<uint64_t> sbits((n + 63u) / 64u, 0u);
+    const auto is_s = [&](uint32_t i) -> bool { return (sbits[i >> 6] >> (i & 63u)) & 1u; };
+    {
+        bool next_s = true;                        // the sentinel is S
+        sbits[(n - 1u) >> 6] |= uint64_t{1} << ((n - 1u) & 63u);
+        uint32_t next_c = T[n - 1u];
+        for (uint32_t i = n - 1u; i-- > 0;) {
+            const uint32_t c = T[i];
+            const bool st = c < next_c || (c == next_c && next_s);
+            if (st) sbits[i >> 6] |= uint64_t{1} << (i & 63u);
+            next_s = st;
+            next_c = c;
         }
-        for (uint32_t c = 0; c < sigma; ++c) ptr[c] = start[c];
+    }
+    const auto is_lms = [&](uint32_t i) { return i > 0u && is_s(i) && !is_s(i - 1u); };
+
+    // One bucket table, recomputed from the counts each time it is needed:
+    // the reduced alphabet of a large block has millions of names, and a
+    // second table of that size is not worth one sequential pass.
+    std::vector<uint32_t> bkt(sigma);
+    const auto counts = [&]() {
+        std::fill(bkt.begin(), bkt.end(), 0u);
+        for (uint32_t i = 0; i < n; ++i) ++bkt[T[i]];
+    };
+    const auto ends = [&]() {
+        counts();
+        uint32_t sum = 0;
+        for (uint32_t c = 0; c < sigma; ++c) { sum += bkt[c]; bkt[c] = sum; }
+    };
+    const auto heads = [&]() {
+        counts();
+        uint32_t sum = 0;
+        for (uint32_t c = 0; c < sigma; ++c) { const uint32_t t = bkt[c]; bkt[c] = sum; sum += t; }
+    };
+    // L-type left to right, then S-type right to left, from whatever LMS
+    // suffixes are already at their bucket ends.
+    const auto induce_ls = [&]() {
+        heads();
         for (uint32_t k = 0; k < n; ++k) {
             const uint32_t j = SA[k];
-            if (j != kUnset && j > 0u && is_s[j - 1u] == 0u) SA[ptr[T[j - 1u]]++] = j - 1u;
+            if (j != kUnset && j > 0u && !is_s(j - 1u)) SA[bkt[T[j - 1u]]++] = j - 1u;
         }
-        for (uint32_t c = 0; c < sigma; ++c) ptr[c] = start[c + 1u];
+        ends();
         for (uint32_t k = n; k-- > 0;) {
             const uint32_t j = SA[k];
-            if (j != kUnset && j > 0u && is_s[j - 1u] != 0u) SA[--ptr[T[j - 1u]]] = j - 1u;
+            if (j != kUnset && j > 0u && is_s(j - 1u)) SA[--bkt[T[j - 1u]]] = j - 1u;
         }
     };
 
-    induce(lms);
+    // step 1: LMS suffixes at their bucket ends (text order), induce
+    std::fill(SA, SA + n, kUnset);
+    ends();
+    for (uint32_t i = n; i-- > 1u;)
+        if (is_lms(i)) SA[--bkt[T[i]]] = i;
+    induce_ls();
 
-    const uint32_t n1 = (uint32_t)lms.size();
-    // position -> its index in `lms`. Two LMS positions are never adjacent, so
-    // halving the index is still one slot each and halves the array.
-    std::vector<uint32_t> lms_idx(n / 2u + 1u);
-    for (uint32_t t = 0; t < n1; ++t) lms_idx[lms[t] >> 1] = t;
-    std::vector<uint32_t> sorted(n1);
-    {
-        uint32_t m = 0;
-        for (uint32_t k = 0; k < n; ++k) {
-            const uint32_t i = SA[k];
-            if (i != kUnset && is_lms(i)) sorted[m++] = i;
-        }
+    // the sorted LMS substrings to the front of SA
+    uint32_t n1 = 0;
+    for (uint32_t k = 0; k < n; ++k) {
+        const uint32_t i = SA[k];
+        if (i != kUnset && is_lms(i)) SA[n1++] = i;
     }
-    // Name the LMS substrings: two are the same name only if they run the same
-    // length over the same characters with the same types.
-    const auto same = [&](uint32_t p, uint32_t q) {
-        if (p == n - 1u || q == n - 1u) return false;   // the sentinel is alone
-        const uint32_t pe = lms[lms_idx[p >> 1] + 1u], qe = lms[lms_idx[q >> 1] + 1u];
-        if (pe - p != qe - q) return false;
-        for (uint32_t d = 0; d <= pe - p; ++d)
-            if (T[p + d] != T[q + d] || is_s[p + d] != is_s[q + d]) return false;
-        return true;
-    };
-    std::vector<uint32_t> named(n1);
-    uint32_t name = 0;
+    // Name them into SA[n1 + pos/2] (two LMS positions are never adjacent, and
+    // n1 <= n/2, so that half of SA has one slot each). Two names are equal
+    // only if the substrings run the same length over the same characters
+    // with the same types; the sentinel's is alone.
+    std::fill(SA + n1, SA + n, kUnset);
+    uint32_t name = 0, prev = kUnset;
     for (uint32_t k = 0; k < n1; ++k) {
-        if (k > 0u && !same(sorted[k], sorted[k - 1u])) ++name;
-        named[lms_idx[sorted[k] >> 1]] = name;
+        const uint32_t p = SA[k];
+        bool diff = true;
+        if (prev != kUnset && p != n - 1u && prev != n - 1u) {
+            diff = false;
+            for (uint32_t d = 0;; ++d) {
+                if (T[p + d] != T[prev + d] || is_s(p + d) != is_s(prev + d)) { diff = true; break; }
+                if (d > 0u && (is_lms(p + d) || is_lms(prev + d))) {
+                    diff = !(is_lms(p + d) && is_lms(prev + d));
+                    break;
+                }
+            }
+        }
+        if (diff) { if (prev != kUnset) ++name; prev = p; }
+        SA[n1 + (p >> 1)] = name;
     }
-    std::vector<uint32_t> sa1(n1);
-    if (name + 1u == n1) {          // every name distinct: the order is known
-        for (uint32_t t = 0; t < n1; ++t) sa1[named[t]] = t;
-    } else {
-        SaIs<uint32_t>(named.data(), n1, name + 1u, sa1.data());
+    const uint32_t names = name + 1u;
+    // the reduced string, in text order, to the END of SA
+    {
+        uint32_t j = n;
+        for (uint32_t i = n; i-- > n1;)
+            if (SA[i] != kUnset) SA[--j] = SA[i];
     }
-    std::vector<uint32_t> seeds(n1);
-    for (uint32_t t = 0; t < n1; ++t) seeds[t] = lms[sa1[t]];
-    induce(seeds);
+    uint32_t* s1 = SA + (n - n1);
+    if (names < n1) {
+        // the recursion allocates its own bit and bucket tables; ours are
+        // rebuilt from T afterwards, so the bucket table can go meanwhile
+        std::vector<uint32_t>().swap(bkt);
+        const uint32_t* s1c = s1;
+        SaIs(s1c, n1, names, SA);
+        bkt.assign(sigma, 0u);
+    } else {                    // every name distinct: the order is known
+        for (uint32_t t = 0; t < n1; ++t) SA[s1[t]] = t;
+    }
+    // reduced order -> LMS positions (the positions overwrite s1, now spent)
+    {
+        uint32_t t = 0;
+        for (uint32_t i = 1; i < n; ++i)
+            if (is_lms(i)) s1[t++] = i;
+        for (uint32_t k = 0; k < n1; ++k) SA[k] = s1[SA[k]];
+    }
+    std::fill(SA + n1, SA + n, kUnset);
+    // step 3: the sorted LMS suffixes at their bucket ends, right to left
+    ends();
+    for (uint32_t k = n1; k-- > 0;) {
+        const uint32_t j = SA[k];
+        SA[k] = kUnset;
+        SA[--bkt[T[j]]] = j;
+    }
+    induce_ls();
+}
+
+// The smallest rotation of a block whose rotations are all distinct (Shiloach /
+// "minimum expression" two-pointer scan, O(n), no memory).
+static uint32_t MinRotation(const uint8_t* s, uint32_t n) {
+    uint32_t i = 0, j = 1, k = 0;
+    while (i < n && j < n && k < n) {
+        uint32_t a = i + k, b = j + k;
+        if (a >= n) a -= n;
+        if (b >= n) b -= n;
+        const uint8_t x = s[a], y = s[b];
+        if (x == y) { ++k; continue; }
+        if (x > y) i += k + 1u; else j += k + 1u;
+        if (i == j) ++j;
+        k = 0;
+    }
+    return i < j ? i : j;
 }
 
 // True when no two rotations of `s` are equal, which is what lets the suffix
@@ -949,20 +1023,253 @@ static bool AllRotationsDistinct(const uint8_t* s, uint32_t n) {
     return !(p < n && n % p == 0u);
 }
 
-uint32_t NzBwtTransform(const uint8_t* in, uint32_t n, uint8_t* out) {
+// The fast route for blocks with little repetition (compressed or random
+// data, which is what a BWT of a disc image or an archive mostly gets): bucket
+// the rotations by their first two bytes, then sort each bucket by the next
+// bytes eight at a time, as big-endian words, down to a fixed depth. The
+// buckets are independent and are shared out over `threads`. Rotations still
+// tied at that depth (a run of zeros, a repeated stretch) are finished by
+// prefix doubling over those groups only (Larsson & Sadakane): a rank per
+// rotation, and each round sorts a tied group by the rank of the rotation
+// `h` further on, doubling h. When the tied rotations are a large part of the
+// block (repetitive data, where the suffix sort is the better tool) this gives
+// up and returns false. The order is the plain lexicographic order of the
+// rotations, so it is the one any correct sort produces.
+static bool FastRotationSort(const uint8_t* in, uint32_t n, uint32_t* SA, unsigned threads) {
+    constexpr uint32_t kDepth = 128u;              // bytes compared past the first two
+    if (n < 1024u) return false;
+    // the block with its first kDepth + 16 bytes again behind it: every word
+    // a comparison reads is then a plain load
+    std::vector<uint8_t> pb(static_cast<size_t>(n) + kDepth + 16u);
+    std::memcpy(pb.data(), in, n);
+    for (uint32_t i = 0; i < kDepth + 16u; ++i) pb[n + i] = in[i % n];
+    const uint8_t* const b = pb.data();
+    std::vector<uint32_t> start(65537u, 0u);
+    for (uint32_t i = 0; i < n; ++i) ++start[((uint32_t)b[i] << 8 | b[i + 1u]) + 1u];
+    for (uint32_t c = 1; c <= 65536u; ++c) start[c] += start[c - 1u];
+    {
+        std::vector<uint32_t> ptr(start.begin(), start.end() - 1);
+        for (uint32_t i = 0; i < n; ++i) SA[ptr[(uint32_t)b[i] << 8 | b[i + 1u]]++] = i;
+    }
+    const auto word = [b](uint32_t pos, uint32_t d) {
+        uint64_t w;
+        std::memcpy(&w, b + pos + d, 8);
+        return __builtin_bswap64(w);
+    };
+    // past this many rotations tied at kDepth, hand the block to the suffix sort
+    // (NZOPT_BWT_TIEALL=1: never give up -- for the tests of the doubling stage)
+    const uint64_t tie_cap = NZ_ENV("NZOPT_BWT_TIEALL") != nullptr ? uint64_t{n} : n / 8u;
+    std::atomic<uint64_t> tied_total{0};
+    std::atomic<bool> give_up{false};
+    std::atomic<uint32_t> next{0};
+    std::mutex tie_mu;
+    std::vector<std::pair<uint32_t, uint32_t>> ties;   // [lo, hi) of SA, tied at kDepth + 2 bytes
+    const auto work = [&]() {
+        struct KP { uint64_t k; uint32_t p; };
+        std::vector<KP> v;
+        std::vector<std::pair<uint32_t, uint32_t>> todo, deeper, my_ties;
+        for (;;) {
+            const uint32_t c0 = next.fetch_add(256u);
+            if (c0 >= 65536u || give_up.load(std::memory_order_relaxed)) break;
+            for (uint32_t c = c0; c < c0 + 256u; ++c) {
+                const uint32_t lo = start[c], hi = start[c + 1u];
+                if (hi - lo < 2u) continue;
+                v.resize(hi - lo);
+                for (uint32_t k = lo; k < hi; ++k) v[k - lo] = KP{word(SA[k], 2u), SA[k]};
+                uint32_t d = 2u;
+                todo.clear();
+                todo.emplace_back(0u, hi - lo);
+                while (!todo.empty()) {
+                    // every run in `todo` is tied on its first d bytes
+                    deeper.clear();
+                    for (const auto& r : todo) {
+                        std::sort(v.begin() + r.first, v.begin() + r.second,
+                                  [](const KP& x, const KP& y) { return x.k < y.k; });
+                        for (uint32_t i = r.first; i < r.second;) {
+                            uint32_t j = i + 1u;
+                            while (j < r.second && v[j].k == v[i].k) ++j;
+                            if (j - i > 1u) deeper.emplace_back(i, j);
+                            i = j;
+                        }
+                    }
+                    if (deeper.empty()) break;
+                    d += 8u;
+                    if (d >= kDepth + 2u) {
+                        for (const auto& r : deeper) {
+                            my_ties.emplace_back(lo + r.first, lo + r.second);
+                            if (tied_total.fetch_add(r.second - r.first) + (r.second - r.first) > tie_cap)
+                                give_up.store(true);
+                        }
+                        break;
+                    }
+                    for (const auto& r : deeper)
+                        for (uint32_t i = r.first; i < r.second; ++i) v[i].k = word(v[i].p, d);
+                    todo.swap(deeper);
+                }
+                for (uint32_t k = lo; k < hi; ++k) SA[k] = v[k - lo].p;
+            }
+        }
+        std::lock_guard<std::mutex> lk(tie_mu);
+        ties.insert(ties.end(), my_ties.begin(), my_ties.end());
+    };
+    if (threads <= 1u) {
+        work();
+    } else {
+        std::vector<std::thread> th;
+        for (unsigned t = 1; t < threads; ++t) th.emplace_back(work);
+        work();
+        for (auto& t : th) t.join();
+    }
+    if (NZ_ENV("NZOPT_TRACE_BWTFAST")) {
+        uint32_t mx = 0;
+        for (const auto& r : ties) mx = std::max(mx, r.second - r.first);
+        std::fprintf(stderr, "[BWTFAST] n=%u tied=%llu groups=%zu max=%u gave_up=%d\n", n,
+                     (unsigned long long)tied_total.load(), ties.size(), mx, (int)give_up.load());
+    }
+    if (give_up.load()) return false;
+    if (ties.empty()) return true;
+    // The tied groups are usually runs of one byte (the zero padding of an
+    // image): rotations that start inside such runs order by how much of the
+    // run is left -- the shorter one meets the byte after its run first -- and
+    // only equal runs need the bytes beyond. So first try a direct comparison
+    // that steps over the runs, with a budget on the bytes it compares; a
+    // repeated stretch that is not a run can make it expensive, and then the
+    // comparison throws and the groups go to the doubling below instead (which
+    // needs a 4-byte rank per rotation of the block).
+    {
+        struct Over {};
+        uint64_t budget = 16ull * n + (1u << 20);
+        const auto runlen = [&](uint32_t p) {
+            const uint8_t c = in[p];
+            uint32_t L = 1, q = p + 1u == n ? 0u : p + 1u;
+            while (in[q] == c) {          // a whole-block run is periodic, excluded
+                ++L;
+                if (++q == n) q = 0;
+                if (--budget == 0u) throw Over{};
+            }
+            return L;
+        };
+        const auto less = [&](const std::pair<uint32_t, uint32_t>& x, const std::pair<uint32_t, uint32_t>& y) {
+            uint32_t p = x.first, q = y.first;
+            if (x.second != y.second) {
+                // the shorter run meets its next byte where the longer still has c
+                const bool xs = x.second < y.second;
+                const uint32_t m = xs ? x.second : y.second;
+                uint32_t at = (xs ? p : q) + m;
+                if (at >= n) at -= n;
+                const uint8_t next = in[at], c = in[p];
+                return xs ? (next < c) : (c < next);
+            }
+            uint32_t left = n;
+            p += x.second; if (p >= n) p -= n;
+            q += x.second; if (q >= n) q -= n;
+            while (left != 0u) {
+                const uint32_t len = std::min(left, std::min(n - p, n - q));
+                const int r = std::memcmp(in + p, in + q, len);
+                if (r != 0) {
+                    // find the byte for the budget, then answer
+                    uint32_t k = 0;
+                    while (in[p + k] == in[q + k]) ++k;
+                    if (budget <= k) throw Over{};
+                    budget -= k;
+                    return r < 0;
+                }
+                if (budget <= len) throw Over{};
+                budget -= len;
+                left -= len;
+                p += len; if (p >= n) p = 0;
+                q += len; if (q >= n) q = 0;
+            }
+            return false;                 // equal rotations: excluded by the caller
+        };
+        try {
+            std::vector<std::pair<uint32_t, uint32_t>> g;
+            for (const auto& r : ties) {
+                g.resize(r.second - r.first);
+                for (uint32_t k = r.first; k < r.second; ++k) g[k - r.first] = {SA[k], runlen(SA[k])};
+                std::sort(g.begin(), g.end(), less);
+                for (uint32_t k = r.first; k < r.second; ++k) SA[k] = g[k - r.first].first;
+            }
+            return true;
+        } catch (const Over&) {
+            // SA within the groups is some permutation of them: the doubling
+            // below re-sorts every group from scratch
+        }
+    }
+    // Larsson-Sadakane over the tied groups. rank = the SA index of the first
+    // member of a rotation's group (its own index once it stands alone); every
+    // tied group agrees on its first h bytes.
+    std::vector<uint8_t>().swap(pb);
+    std::vector<uint32_t> rank(n);
+    for (uint32_t k = 0; k < n; ++k) rank[SA[k]] = k;
+    for (const auto& r : ties)
+        for (uint32_t k = r.first; k < r.second; ++k) rank[SA[k]] = r.first;
+    uint32_t h = kDepth + 2u;
+    std::vector<std::pair<uint32_t, uint32_t>> kv, cur = ties, nxt;
+    while (!cur.empty()) {
+        nxt.clear();
+        for (const auto& r : cur) {
+            kv.resize(r.second - r.first);
+            for (uint32_t k = r.first; k < r.second; ++k) {
+                uint32_t q = SA[k] + h;
+                if (q >= n) q -= n;
+                kv[k - r.first] = {rank[q], SA[k]};
+            }
+            std::sort(kv.begin(), kv.end());
+            for (uint32_t i = 0; i < (uint32_t)kv.size();) {
+                uint32_t j = i + 1u;
+                while (j < (uint32_t)kv.size() && kv[j].first == kv[i].first) ++j;
+                const uint32_t g = r.first + i;
+                for (uint32_t t = i; t < j; ++t) {
+                    SA[r.first + t] = kv[t].second;
+                    rank[kv[t].second] = (j - i > 1u) ? g : r.first + t;
+                }
+                if (j - i > 1u) nxt.emplace_back(g, r.first + j);
+                i = j;
+            }
+        }
+        cur.swap(nxt);
+        h = (h > n / 2u) ? n : 2u * h;    // h >= n: every rotation is distinct by then
+        if (h >= n && !cur.empty()) {
+            h = h % n;                     // cannot happen for distinct rotations; stay safe
+            if (h == 0u) return false;
+        }
+    }
+    return true;
+}
+
+uint32_t NzBwtTransform(const uint8_t* in, uint32_t n, uint8_t* out, uint32_t* sa_scratch, unsigned threads) {
     if (n == 0u) return 0;
     if (n == 1u) { out[0] = in[0]; return 0; }
     if (n >= 1024u && n < 0x40000000u && NZ_ENV("NZOPT_BWT_DOUBLING") == nullptr &&
         AllRotationsDistinct(in, n)) {
-        // The linear route: every rotation is its own, so sorting the suffixes
-        // of the block written twice puts them in the same order.
-        const uint32_t m = 2u * n + 1u;
-        std::vector<uint32_t> sa(m);
+        // The linear route. Rotated to its smallest rotation the block is a
+        // Lyndon word (its rotations are all distinct), and the rotations of a
+        // Lyndon word sort exactly as its suffixes do, a suffix that is a
+        // prefix of another counting as the smaller: the word is unbordered,
+        // so after a shorter suffix runs out the rotation goes on with the word
+        // itself, which is below every proper suffix. So one suffix sort of
+        // the block plus a sentinel gives the order: n + 1 entries, where
+        // sorting the block written twice took 2n + 1 and twice the time.
+        const uint32_t m = n + 1u;
+        std::vector<uint32_t> sa_own;
+        uint32_t* sa = sa_scratch;
+        if (sa == nullptr) { sa_own.resize(m); sa = sa_own.data(); }
+        if (NZ_ENV("NZOPT_BWT_NOFAST") == nullptr && FastRotationSort(in, n, sa, threads)) {
+            uint32_t primary = 0;
+            for (uint32_t k = 0; k < n; ++k) {
+                const uint32_t i = sa[k];
+                if (i == 0u) primary = k;
+                out[k] = in[i == 0u ? n - 1u : i - 1u];
+            }
+            return primary;
+        }
+        const uint32_t r = MinRotation(in, n);
         // The suffix sort reads its string at random, so its width is what the
         // cache sees. A block almost never uses all 256 byte values, and the
         // sentinel is the only reason a byte does not fit: renumbering the
         // values that ARE present -- an increasing map, so the order is the
-        // same -- leaves 0 free for it and halves the string.
+        // same -- leaves 0 free for it.
         uint8_t used[256] = {0};
         for (uint32_t i = 0; i < n; ++i) used[in[i]] = 1u;
         uint32_t distinct = 0;
@@ -973,21 +1280,27 @@ uint32_t NzBwtTransform(const uint8_t* in, uint32_t n, uint8_t* out) {
         }
         if (distinct < 256u) {
             std::vector<uint8_t> t(m);
-            for (uint32_t i = 0; i < n; ++i) t[i] = t[i + n] = map8[in[i]];
-            t[m - 1u] = 0u;                   // the sentinel, below every byte
-            SaIs<uint8_t>(t.data(), m, distinct + 1u, sa.data());
+            for (uint32_t i = 0; i < n - r; ++i) t[i] = map8[in[r + i]];
+            for (uint32_t i = 0; i < r; ++i) t[n - r + i] = map8[in[i]];
+            t[n] = 0u;                        // the sentinel, below every byte
+            const uint8_t* tp = t.data();
+            SaIs(tp, m, distinct + 1u, sa);
         } else {
-            std::vector<uint16_t> t(m);
-            for (uint32_t i = 0; i < n; ++i) t[i] = t[i + n] = (uint16_t)(in[i] + 1u);
-            t[m - 1u] = 0u;
-            SaIs<uint16_t>(t.data(), m, 257u, sa.data());
+            std::vector<uint8_t> w(n);
+            std::memcpy(w.data(), in + r, n - r);
+            std::memcpy(w.data() + (n - r), in, r);
+            const SentinelBytes T{w.data(), n};
+            SaIs(T, m, 257u, sa);
         }
-        uint32_t primary = 0, j = 0;
+        // suffix i of the word = rotation (i + r) % n of the block
+        const uint32_t row0 = (n - r) % n;    // the word's suffix that is the unrotated block
+        uint32_t primary = 0;
         for (uint32_t k = 1; k < m; ++k) {    // sa[0] is the sentinel's own suffix
             const uint32_t i = sa[k];
-            if (i >= n) continue;             // a rotation of the second copy
-            if (i == 0u) primary = j;
-            out[j++] = in[(i + n - 1u) % n];
+            if (i == row0) primary = k - 1u;
+            uint32_t src = i + r + n - 1u;    // the byte before rotation (i + r) % n
+            while (src >= n) src -= n;
+            out[k - 1u] = in[src];
         }
         return primary;
     }
@@ -1237,11 +1550,13 @@ struct BwtBucketEncoder {
     BwtUnpackInput::ModelC model_c_[256];
     // What the run walk hands the coding loop: everything a coded rank needs
     // that comes from C and P, which the coding itself never touches.
-    struct RankStep {
+#pragma pack(push, 1)
+    struct RankStep {               // packed: one per rank, so ~n of them (7 bytes, not 8)
         uint32_t delta;
         uint16_t hash2;
         uint8_t sym;
     };
+#pragma pack(pop)
     std::vector<RankStep> steps_;   // kept across buckets, cleared per bucket
 
     // Returns the arithmetic stream's size (0 = declined: it overflowed), with the
@@ -1327,6 +1642,9 @@ struct BwtBucketEncoder {
         // loop itself advances, so it stays where it was.
         uint32_t nb_ = 0;
         steps_.clear();
+        // one step per rank coded, at most one per byte: reserving the bound
+        // once avoids the doubling growth (and its copy) on a large bucket
+        steps_.reserve(n);
         {
             uint32_t cur_b[256];
             std::memcpy(cur_b, occ_start_, sizeof(cur_b));
@@ -1721,18 +2039,49 @@ uint32_t NzBwtEncodeInput(const uint8_t* bwt, uint32_t n, uint32_t cap, std::vec
             if (area_off[c] != end) std::memmove(pool_in + area_off[c], pool_in + end, count[c]);
         }
     }
-    std::vector<uint8_t> streams, stream;
+    std::vector<uint8_t> streams;
     uint32_t coded[256] = {0};                      // 0 = stored raw
-    const uint8_t* src = bwt;
-    for (uint32_t c = 0; c < 256u; ++c) {
-        const uint32_t cnt = count[c];
-        if (cnt == 0u) continue;
-        const uint8_t* data = src;
-        src += cnt;
-        BwtEncodeBucket(data, cnt, alloc[c], stream, pool_in != nullptr ? pool_in + area_off[c] : nullptr);
-        if (stream.empty()) { streams.insert(streams.end(), data, data + cnt); continue; }
+    // Each bucket is coded on its own (its own model, its own pool area), so
+    // above one thread they are coded at the same time, as the original's
+    // worker jobs do; the streams are then joined in symbol order.
+    uint32_t first[256];
+    std::vector<uint32_t> todo;
+    {
+        uint32_t at = 0;
+        for (uint32_t c = 0; c < 256u; ++c) {
+            first[c] = at;
+            at += count[c];
+            if (count[c] != 0u) todo.push_back(c);
+        }
+    }
+    std::vector<std::vector<uint8_t>> bucket_stream(256);
+    {
+        std::atomic<uint32_t> next{0};
+        const auto work = [&]() {
+            for (;;) {
+                const uint32_t t = next.fetch_add(1u);
+                if (t >= (uint32_t)todo.size()) return;
+                const uint32_t c = todo[t];
+                BwtEncodeBucket(bwt + first[c], count[c], alloc[c], bucket_stream[c],
+                                pool_in != nullptr ? pool_in + area_off[c] : nullptr);
+            }
+        };
+        const unsigned workers = (unsigned)std::min<size_t>(threads > 1u ? threads : 1u, todo.size());
+        if (workers <= 1u) {
+            work();
+        } else {
+            std::vector<std::thread> th;
+            for (unsigned w = 1; w < workers; ++w) th.emplace_back(work);
+            work();
+            for (auto& t : th) t.join();
+        }
+    }
+    for (const uint32_t c : todo) {
+        std::vector<uint8_t>& stream = bucket_stream[c];
+        if (stream.empty()) { streams.insert(streams.end(), bwt + first[c], bwt + first[c] + count[c]); continue; }
         coded[c] = (uint32_t)stream.size();
         streams.insert(streams.end(), stream.begin(), stream.end());
+        std::vector<uint8_t>().swap(stream);
     }
 
     // The bucket table, in symbol order, read back from the tail.

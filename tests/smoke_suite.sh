@@ -5,6 +5,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RECON_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 RECON_BIN="${RECON_ROOT}/bin/nz-re"
+# The original exits 0 on every error (quirk, see NZ_STRICT_EXIT); the codes
+# checked here are the strict ones.
+export NZ_STRICT_EXIT=1
 if [[ ! -x "${RECON_BIN}" ]]; then
   RECON_BIN="${RECON_ROOT}/build-release/nz-re"
 fi
@@ -54,19 +57,19 @@ assert_contains "usage:" "usage_no_args"
 
 run_capture "${RECON_BIN}" zzz
 assert_rc 1 "unknown_command"
-assert_contains "Unknown command zzz" "unknown_command"
+assert_contains "Unknown command: zzz" "unknown_command"
 
 run_capture "${RECON_BIN}" l
 assert_rc 1 "missing_archive"
-assert_contains "archive name missing" "missing_archive"
+assert_contains "Error: Archive name missing..." "missing_archive"
 
 run_capture "${RECON_BIN}" info
 assert_rc 0 "info"
-assert_contains "Host information" "info"
+assert_contains "CPU-features:" "info"
 
 run_capture "${RECON_BIN}" w32c
-assert_rc 2 "w32c_omitted"
-assert_contains "SFX creation is intentionally omitted" "w32c_omitted"
+assert_rc 1 "w32c_no_archive"
+assert_contains "Error: Archive name missing..." "w32c_no_archive"
 
 run_capture "${RECON_BIN}" l "${TMP_DIR}/missing.nz"
 assert_rc 1 "cannot_open"
@@ -75,12 +78,12 @@ assert_contains "Cannot open archive!" "cannot_open"
 printf 'not-a-nanozip\n' > "${TMP_DIR}/plain.bin"
 run_capture "${RECON_BIN}" l "${TMP_DIR}/plain.bin"
 assert_rc 1 "not_nanozip"
-assert_contains "File is not a NanoZip archive." "not_nanozip"
+assert_contains "Cannot open archive!" "not_nanozip"
 
 printf '\xAE\x01NanoZip 1.10 alpha' > "${TMP_DIR}/incompatible.nz"
 run_capture "${RECON_BIN}" l "${TMP_DIR}/incompatible.nz"
 assert_rc 1 "incompatible_version"
-assert_contains "incompatible version (1.10)" "incompatible_version"
+assert_contains "Archive file is made with incompatible version (0.78)." "incompatible_version"
 
 echo "[smoke] metadata de extraccion (perm + mtime)"
 

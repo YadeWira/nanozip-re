@@ -14066,6 +14066,8 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
                 // buffer before the driver turns it down.
                 shadow->Write(shadow->Alt(), p1buf.data(), m);
             }
+            // a rejected candidate is never read again: one block's worth of memory
+            if (!p1_on) std::vector<std::uint8_t>().swap(p1buf);
         }
 
         // param2 (FUN_0808ff20), the second: collapse runs of six or more equal
@@ -14092,6 +14094,7 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
                 lz_in = p2buf.data();
                 m = r;
             }
+            if (!p2_on) std::vector<std::uint8_t>().swap(p2buf);
         }
 
         // NZOPT_DUMP_LZIN=<path>: the exact bytes the LZ/BWT stage is handed for
@@ -14329,7 +14332,13 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
             if (NZ_ENV("NZOPT_TRACE_STAGES"))
                 std::fprintf(stderr, "[STG2] m=%u p15=%d p14=%d\n", m, (int)p15_on, (int)p14_on);
             std::vector<std::uint8_t> bwt(m + 4u);
-            const std::uint32_t primary = NzBwtTransform(lz_in, m, bwt.data());
+            // The suffix array goes where the pool emulation's sort is about to
+            // write anyway (shadow->Bwt below rewrites all of it): those pages
+            // are made resident by that pass in any case, so the sort costs no
+            // block-sized allocation of its own (4 bytes per byte of block).
+            const std::uint32_t primary = NzBwtTransform(lz_in, m, bwt.data(),
+                                                         shadow != nullptr ? shadow->BwtScratch(m) : nullptr,
+                                                         nzr::opt_enc::EngineThreads());
             // NZOPT_DUMP_BWT=<prefix> (quirk 72 work): each BWT block's input
             // and L column, <prefix>.<k>.in / .L, k counting the stream's blocks.
             if (const char* dbw = NZ_ENV("NZOPT_DUMP_BWT")) {
@@ -14945,24 +14954,43 @@ public:
         if (stream >= dst_.size()) dst_.resize(stream + 1u);
         dst_[stream] = std::move(c);
     }
+    // Only a record HEADER is ever held here; the body goes on to its check as it
+    // comes (the checks take a byte stream). Buffering whole records cost a full
+    // copy of every DATA record: the serial writer hands a block's header and its
+    // body over separately, so `a -cn` of 512 MB held a second 512 MB here.
     void Feed(const unsigned char* p, std::size_t n) {
-        if (n == 0u) return;
-        buf_.insert(buf_.end(), p, p + n);
-        std::size_t at = 0;
-        for (;;) {
+        while (n != 0u && !bad_) {
+            if (left_ != 0u) {
+                const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(left_, n));
+                if (cur_ != nullptr) cur_->Feed(p, take);
+                p += take; n -= take; left_ -= take;
+                continue;
+            }
+            // a header is at most 12 bytes (10 of tag, 2 of stream)
+            const std::size_t old = buf_.size();
+            const std::size_t k = std::min<std::size_t>(n, 16u);
+            buf_.insert(buf_.end(), p, p + k);
             unsigned stream = 0;
-            std::size_t end = 0;
-            if (!Next(at, &stream, &end)) break;
-            if (stream < dst_.size() && dst_[stream]) dst_[stream]->Feed(buf_.data() + at, end - at);
-            at = end;
+            std::size_t hlen = 0;
+            std::uint64_t sz = 0;
+            if (!Header(&stream, &hlen, &sz)) {   // incomplete (or bad): all k taken
+                p += k; n -= k;
+                continue;
+            }
+            cur_ = (stream < dst_.size() && dst_[stream]) ? dst_[stream].get() : nullptr;
+            if (cur_ != nullptr) cur_->Feed(buf_.data(), hlen);
+            const std::size_t used = hlen - old;   // input bytes the header took
+            p += used; n -= used;
+            buf_.clear();
+            left_ = sz;
         }
-        if (at != 0u) buf_.erase(buf_.begin(), buf_.begin() + static_cast<std::ptrdiff_t>(at));
     }
-    bool Clean() const { return buf_.empty() && !bad_; }   // no record left half-written
+    bool Clean() const { return buf_.empty() && left_ == 0u && !bad_; }   // no record left half-written
 private:
-    bool Next(std::size_t at, unsigned* stream, std::size_t* end) {
+    // the record header at the front of buf_: false while incomplete (or bad)
+    bool Header(unsigned* stream, std::size_t* hlen, std::uint64_t* size) {
         const std::size_t n = buf_.size();
-        std::size_t p = at;
+        std::size_t p = 0;
         if (p >= n || bad_) return false;
         unsigned char c = buf_[p++];
         std::uint64_t tag = c & 0x7fu;
@@ -14985,13 +15013,15 @@ private:
             }
             st = r >> 4;
         }
-        if (sz > n - p) return false;
         *stream = st;
-        *end = p + static_cast<std::size_t>(sz);
+        *hlen = p;
+        *size = sz;
         return true;
     }
     std::vector<std::shared_ptr<LiveStreamCheck>> dst_;
-    std::vector<unsigned char> buf_;
+    std::vector<unsigned char> buf_;   // a header still incomplete
+    LiveStreamCheck* cur_ = nullptr;   // where the body being passed goes
+    std::uint64_t left_ = 0;           // body bytes still to pass on
     bool bad_ = false;
 };
 
@@ -15486,6 +15516,10 @@ bool LegacyWriteStoreStream(std::vector<unsigned char>& out, unsigned stream, co
         // then taken from its front; the metadata below follows the reader.
         const bool ra = chunked && codec.p0 >= 5u && codec.read_ahead > 0u;
         std::vector<unsigned char>& sink = ra ? ahead : block;
+        // The store reads a whole window into `block`: grown by doubling it peaked
+        // at 1.5x the block while reallocating (1057 MB for a 512 MB -cn block, the
+        // original 529). One allocation of the block's size instead.
+        if (!chunked && block.capacity() < want) block.reserve(static_cast<std::size_t>(want));
         // The reader thread keeps its R bytes (codec.read_ahead) ahead of what the
         // driver has TAKEN: first it must hold the driver's read (up to `want`, cut
         // at the first file end), then it refills to R past that read's end.

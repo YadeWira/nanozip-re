@@ -28,9 +28,12 @@
 // out of bounds the way the reference does.
 bool NzBwtUntransform(uint8_t* data, uint32_t data_size, uint32_t bwt_pos);
 // Forward Burrows-Wheeler transform of `in` (n bytes) into `out` (n bytes), for
-// the encoder: returns the bwt_start_pos the decoder needs. Rotation sort by
-// prefix doubling; canonical output.
-uint32_t NzBwtTransform(const uint8_t* in, uint32_t n, uint8_t* out);
+// the encoder: returns the bwt_start_pos the decoder needs. Canonical output.
+// `sa_scratch`, when given, is room for n + 1 32-bit words the sort may use as
+// its suffix array instead of allocating one (its contents are left undefined).
+// `threads` > 1 lets the sort share a block of little repetition out over threads.
+uint32_t NzBwtTransform(const uint8_t* in, uint32_t n, uint8_t* out, uint32_t* sa_scratch = nullptr,
+                        unsigned threads = 1u);
 // The BWT bucket encoder (FUN_0806c350): codes `bwt` (n bytes of BWT output)
 // into the payload NzBwtDecodeInput reads. `cap` is the caller's room (the -co
 // trial gate passes 0x600487). Returns the payload size, or 0 when the payload

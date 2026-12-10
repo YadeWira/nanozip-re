@@ -44,7 +44,7 @@ its own `a` on the same inputs with the same switches (`-t1`) is the reference, 
 |---|---|
 | Synthetic fixtures, 12 × 8 codecs (`tests/native_only_v2.sh`) | 96/96 byte-exact (2026-09-23) |
 | Multi-file archives, 12 selectors × 9 shapes, trees + listings (`tests/multifile_v2.sh`); multi-block `-t1` attribute records (`tests/parity/multiblock_attrs.sh`) | 144/144 + 72/72; 105/105, the original's `l` mode shift reproduced ([quirk 76](docs/ORIGINAL_QUIRKS.md)) (2026-09-23) |
-| Release verification package: 87 `.nz` and 8 self-extracting `.exe` archives (all eight codecs, single- and multi-file, parallel containers, a `-co` archive with a stored LZ block), plus one whose stored name is not valid UTF-8, checked by content | 245/245 checks on each of the four v0.18.4-pre binaries, the Windows two on a real Windows 10 from inside the release zips; on a real Windows XP SP3 the 32-bit `.exe` tests the 95 archives with `t` (2026-12-04) |
+| Release verification package: 87 `.nz` and 8 self-extracting `.exe` archives (all eight codecs, single- and multi-file, parallel containers, a `-co` archive with a stored LZ block), plus one whose stored name is not valid UTF-8, checked by content | 245/245 checks on each of the four v0.18.5-pre binaries, the Windows two on a real Windows 10 from inside the release zips; on a real Windows XP SP3 the 32-bit `.exe` tests the 95 archives with `t` (2026-12-10) |
 | Real files: 61 × 8 codecs (`tests/real_corpus_sweep.sh`), 155 × 8, a stratified 3037 × 8, and 744 file × codec pairs of 20-300 MB | 488/488, 1240/1240, 24 272/24 272, and no open failure (2026-09-02 to 2026-09-05) |
 | One entry over 4 GB: a reporter's 4.6 GB `-cO` archive, and a 4.5 GB entry written by the original with each codec | all eight codecs `t` OK and extract byte-identically on a 64-bit build (v0.14.0-pre); a 32-bit build decodes the 4.6 GB archive too, checksum verified (v0.14.2-pre) |
 | One file over 4 GiB split across the compressors of a parallel archive: a 4.63 GB DVD image, `a -cf` by the original (16 slices, 8-byte offset records) | v0.18.4-pre `x` identical to the image, `t` OK, and the original extracts ours; `-cf -t1` byte-identical to the original's archive. Every earlier version wrote the slices past 4 GiB 4 GiB early, silently. The 32-bit builds run out of memory on it at the default thread count (2026-12-04) |
@@ -196,6 +196,13 @@ tables: [Performance](https://github.com/YadeWira/nanozip-re/wiki/Performance). 
   a time, as `-cf`/`-cF`, `-co`/`-cO` and `-cc` already did and as the original does, except under
   `NZ_SAFE=1` or when checksums cannot be judged entry by entry (those still buffer the whole output). Most of what is left is the archive's mapping, which the
   original reads through a buffer instead, and, for `-co`/`-cO`, the output of one large block.
+- **Encode memory** is above the original's, by more as the input grows. Peak resident memory of `a`,
+  64 MiB inputs, 2026-12-10, v0.18.4-pre / v0.18.5-pre (byte-identical archives), in MiB: random bytes
+  `-co -t1` 3302 / 1567, `-cO -t1` 3301 / 1568, `-co` at the default thread count 1549 / 846; `-cn` of a
+  64 MiB mixed file 134 / 71, of 512 MB 1030 / 519. On text and mixed files `-co`/`-cO` are roughly unchanged
+  (650-870 MiB). On 2.7-8.5 GB disc images at the default thread count, `-cf`/`-cF`/`-cd`/`-cD`/`-co` took
+  2.9-15 GB (`-cO` about 2.4 GB, `-cn`/`-cc` about 1.1 GB) against at most 1.06 GiB for the original
+  (v0.18.3-pre and a pre-release v0.18.4 build).
 - **Console.** The banner's MHz field is a measured figure in the original, not the clock, and is not
   matched. On a mapped archive the footer's `IO-in` figure is the mapping call (0.00 s, an enormous
   rate) where the original times a read.

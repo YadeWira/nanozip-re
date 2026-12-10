@@ -743,6 +743,16 @@ void PoolShadow::Bwt(const std::uint8_t* in, std::uint32_t n, const std::uint8_t
     std::memmove(img.data() + kIn, img.data() + kIn + n + 0x400u, n);
 }
 
+std::uint32_t* PoolShadow::BwtScratch(std::uint32_t n) {
+    if (img.empty() || n < 0x400u) return nullptr;
+    // the same layout and room test as Bwt(): sa = cnt + 0x100000, n words + 20
+    const std::uint64_t sa = kIn + ((static_cast<std::uint64_t>(n) + 0x407u) & ~static_cast<std::uint64_t>(7u)) +
+                             0x100000u;
+    const std::uint64_t need = sa + static_cast<std::uint64_t>(n) * 4u + 80u;
+    if (need > img.size()) return nullptr;
+    return reinterpret_cast<std::uint32_t*>(img.data() + sa);
+}
+
 void PoolShadow::DumpIf(const char* tag) {
     const char* pre = NZ_ENV("NZOPT_SHADOW_DUMP");
     if (pre == nullptr || img.empty()) return;

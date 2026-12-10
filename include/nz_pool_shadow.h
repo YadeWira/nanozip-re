@@ -59,6 +59,12 @@ struct PoolShadow {
     void TakePass(const std::uint8_t* p, std::size_t n) { Write(Alt(), p, n); alt_is_in = !alt_is_in; }
     // FUN_0805d1e0 + the L copy: `in` (n bytes) is the block the BWT sorts.
     void Bwt(const std::uint8_t* in, std::uint32_t n, const std::uint8_t* L, std::uint32_t primary);
+    // Room for n + 1 words where FUN_0805d1e0 keeps its suffix array (cnt +
+    // 1 MB): Bwt() rewrites all of it, so the encoder's own sort may use it
+    // first instead of a block-sized allocation of its own. nullptr when the
+    // image has no room for this block (Bwt() then leaves it alone too) or
+    // the block is one the emulation does not sort there (n < 0x400).
+    std::uint32_t* BwtScratch(std::uint32_t n);
     // NZOPT_SHADOW_DUMP=<prefix>: the whole image as <prefix><tag>_<k>.bin.
     void DumpIf(const char* tag);
 };

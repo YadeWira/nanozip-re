@@ -37,7 +37,15 @@ cd "$W" || exit 1
 
 # ---------------------------------------------------------------- inputs
 # T: 3 MB of text (this repository's sources); R1, R2: 3 MB of random bytes.
-find "$HERE/src" -name '*.cpp' | LC_ALL=C sort | xargs cat 2>/dev/null | head -c 3000000 > q/T
+# the text comes from a fixed tag, not the current tree: whether an input depends
+# on the inheritance changed with every edit of src/ (2026-12: 91/94)
+FIXREV=v0.18.3-pre
+if git -C "$HERE" rev-parse -q --verify "$FIXREV^{commit}" >/dev/null 2>&1; then
+    git -C "$HERE" ls-tree -r --name-only "$FIXREV" src | grep '\.cpp$' | LC_ALL=C sort |
+        while read -r f; do git -C "$HERE" show "$FIXREV:$f"; done | head -c 3000000 > q/T
+else
+    find "$HERE/src" -name '*.cpp' | LC_ALL=C sort | xargs cat 2>/dev/null | head -c 3000000 > q/T
+fi
 python3 -c "
 import random
 for n, s in (('q/R1', 11), ('q/R2', 12)):

@@ -35,11 +35,14 @@ W=${1:-/tmp/nzre_selfcheck}
 rm -rf "$W"; mkdir -p "$W/in/sub"; cd "$W" || exit 1
 
 # inputs: text, random, an empty and a one-byte file, a binary in a subdirectory
-head -c 200000 "$HERE/src/sfx_archive.cpp" > in/text.txt
+# Fixed content, not the current tree: inputs taken from src/ and from the binary
+# changed with every commit and once moved the flip onto a harmless byte.
+FIXREV=v0.18.3-pre
+{ git -C "$HERE" show "$FIXREV:src/sfx_archive.cpp" 2>/dev/null || cat "$HERE/src/sfx_archive.cpp"; } | head -c 200000 > in/text.txt
 python3 -c "import random; random.seed(7); open('in/rnd.bin','wb').write(bytes(random.getrandbits(8) for _ in range(120000)))"
 : > in/empty.dat
 printf 'x' > in/tiny
-head -c 150000 "$OURS" > in/sub/prog.bin
+head -c 150000 "$HERE/tests/fixtures/optimum_golden/smalldist_co.blk1.in.bin" > in/sub/prog.bin
 # nothing but empty files: a -cn -p3 archive of these was written right but its
 # store could not be read back ("Legacy stream prefix is not recognized")
 mkdir -p in_e; : > in_e/a; : > in_e/b; : > in_e/c
