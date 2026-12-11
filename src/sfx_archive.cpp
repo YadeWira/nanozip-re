@@ -5267,7 +5267,7 @@ bool DecodeLzpfMember(
     for (std::size_t cap_idx = 0; cap_idx < cap_candidates.size(); ++cap_idx) {
         const std::size_t window_capacity = cap_candidates[cap_idx];
         pscope.Restart();
-        std::size_t member_done = 0;
+        std::uint64_t member_done = 0;   // 64-bit: a 32-bit build reads members past 4 GiB
         ArcPos stream_data_end = first_block_pos + first_stream_len;
         std::vector<std::uint8_t> window_alloc(
             window_left_pad + window_capacity + window_tail_slack, 0);
@@ -5276,14 +5276,17 @@ bool DecodeLzpfMember(
         // is handed over and reset whenever the next block would not fit.
         const bool rolling = (stream_out != nullptr);
         static constexpr std::size_t kLzpfRollUnit = 0x100000u;
-        std::size_t total_written = 0;
+        std::uint64_t total_written = 0;
         std::vector<unsigned char> decoded_store;
-        std::size_t decoded_base = 0;
+        std::uint64_t decoded_base = 0;
         unsigned char* decoded = direct_out;
         if (rolling) {
             decoded_store.assign(kLzpfRollUnit, 0);
             decoded = decoded_store.data();
         } else if (decoded == nullptr) {
+            // A 32-bit build cannot hold an output past its address space: the size
+            // would be truncated and the copies below run off the buffer.
+            if (total > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() / 2u)) throw std::bad_alloc();
             decoded_store.assign(static_cast<std::size_t>(total), 0);
             decoded = decoded_store.data();
         }
@@ -5295,19 +5298,19 @@ bool DecodeLzpfMember(
             if (total_written - decoded_base + need <= decoded_store.size()) return;
             if (stream_members) {
                 // A member goes out whole: grow, keeping what it holds so far.
-                const std::size_t used = total_written - decoded_base;
+                const std::size_t used = static_cast<std::size_t>(total_written - decoded_base);
                 decoded_store.resize(std::max(decoded_store.size() * 2u, used + need));
                 decoded = decoded_store.data();
                 return;
             }
             if (total_written > decoded_base)
-                (*stream_out)(decoded_store.data(), total_written - decoded_base);
+                (*stream_out)(decoded_store.data(), static_cast<std::size_t>(total_written - decoded_base));
             decoded_base = total_written;
             if (need > decoded_store.size()) decoded_store.assign(need, 0);
             decoded = decoded_store.data();
         };
         // Where an ABSOLUTE output offset lands in the buffer.
-        const auto at_out = [&](std::size_t abs) { return decoded + (abs - decoded_base); };
+        const auto at_out = [&](std::uint64_t abs) { return decoded + static_cast<std::size_t>(abs - decoded_base); };
         auto run_verify = [&]() -> bool {
             if (rolling) return true;   // nothing assembled to check; the sink checks the slice
             if constexpr (std::is_invocable_v<Verify, const unsigned char*, std::size_t>)
@@ -5350,7 +5353,7 @@ bool DecodeLzpfMember(
                 // A member is complete: it is out even if reading the next
                 // record's tag fails, as it is in the original.
                 if (stream_members && total_written > decoded_base) {
-                    (*stream_out)(decoded_store.data(), total_written - decoded_base);
+                    (*stream_out)(decoded_store.data(), static_cast<std::size_t>(total_written - decoded_base));
                     decoded_base = total_written;
                 }
                 // Consume any inter-stream checksum record (tag 0x45/0x47/0x26
@@ -5543,7 +5546,7 @@ bool DecodeLzpfMember(
             // The prefilter branch (uvar9 & 7) == 4 is NOT covered: it has its
             // own position-counter update in the original and never reaches
             // this branch.
-            auto apply_exe_filter = [&](std::size_t out_off, std::size_t n) {
+            auto apply_exe_filter = [&](std::uint64_t out_off, std::size_t n) {
                 if ((uvar9 & 4u) == 0u) return;
                 nzr::cd::NzCdExeUnfilter(at_out(out_off), static_cast<std::uint32_t>(n),
                                 static_cast<std::uint32_t>(out_off + 4u));
@@ -5676,7 +5679,7 @@ bool DecodeLzpfMember(
         // (Per member: only a decode that finished completes its last member; a
         // failed one loses the member it was in.)
         if (rolling && total_written > decoded_base && (!stream_members || decode_ok)) {
-            (*stream_out)(decoded_store.data(), total_written - decoded_base);
+            (*stream_out)(decoded_store.data(), static_cast<std::size_t>(total_written - decoded_base));
             decoded_base = total_written;
         }
         if (trace_lzpf) {
@@ -5686,20 +5689,20 @@ bool DecodeLzpfMember(
                 char path[512];
                 snprintf(path, sizeof(path), "%s.cap%zu", dp, window_capacity);
                 if (FILE* fp = fopen(path, "wb")) {
-                    fwrite(decoded, 1, total_written, fp);
+                    fwrite(decoded, 1, static_cast<std::size_t>(total_written), fp);
                     fclose(fp);
                 }
                 }
             }
-            fprintf(stderr, "[lzpf] cap=%zu blocks=%zu ok=%d written=%zu/%llu verify=%d\n",
-                    window_capacity, blk_idx, (int)decode_ok, total_written,
+            fprintf(stderr, "[lzpf] cap=%zu blocks=%zu ok=%d written=%llu/%llu verify=%d\n",
+                    window_capacity, blk_idx, (int)decode_ok, (unsigned long long)total_written,
                     (unsigned long long)total,
                     (decode_ok && total_written == total) ? (int)run_verify() : -1);
         }
         const bool this_is_first = first_candidate;
         if (first_candidate) {
             first_candidate = false;
-            if (out_member_done != nullptr) *out_member_done = member_done;
+            if (out_member_done != nullptr) *out_member_done = static_cast<std::size_t>(member_done);
         }
         if (decode_ok && total_written == total && run_verify()) {
             // Which dictionary capacity actually decoded: candidate 0 is the value
@@ -5720,7 +5723,7 @@ bool DecodeLzpfMember(
         // (127 MB of a 128 MB file). The store is this candidate's own, so it is
         // trimmed and moved rather than copied.
         if (this_is_first && member_done > 0 && member_done < total && direct_out == nullptr && !rolling) {
-            decoded_store.resize(member_done);
+            decoded_store.resize(static_cast<std::size_t>(member_done));
             // Give back the rest of the allocation: `resize` keeps the capacity
             // of the whole output, which the candidates still to run would pay
             // for on top of their own. This copies member_done bytes -- what the
@@ -8550,7 +8553,10 @@ bool TryParseLegacyCnArchive(
                     //    are none, -hn/-nm); the whole-output checksum search of
                     //    member_verify needs the whole output, so that case stays
                     //    buffered;
-                    //  - the output fits size_t.
+                    // The output may pass 4 GiB on a 32-bit build: the decoder counts it
+                    // in 64 bits and only ever holds one member, so the size_t cap this
+                    // test had sent such a chain to the buffered path, which cannot
+                    // hold it (a 4.6 GB -cf -t1 archive crashed the x86 self-check).
                     // It decodes the DERIVED capacity only. The fallback candidates
                     // never decided an outcome that was measured: 31 of 31 adoptions on
                     // intact archives were candidate 0, and on all 12 damaged -cf/-cF
@@ -8565,8 +8571,7 @@ bool TryParseLegacyCnArchive(
                         for (const LegacyCnEntry& e : entries) tiled += e.size;
                         const bool chain_sink = psink::Available() && !entries.empty() &&
                                                 tiled == total_data_size &&
-                                                (entries_have_checksum || checksum_mode == ChecksumMode::kNone) &&
-                                                total_data_size <= static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max());
+                                                (entries_have_checksum || checksum_mode == ChecksumMode::kNone);
                         if (NZ_ENV("NZ_TRACE_SINK"))
                             std::fprintf(stderr, "[sink] lzpf chain: available=%d entries=%zu tiled=%d checksums=%d -> %s\n",
                                          (int)psink::Available(), entries.size(), (int)(tiled == total_data_size),
@@ -9185,13 +9190,16 @@ static bool TryDecodeLegacyLzhd(
     static constexpr std::size_t kUnit = 0x100000u, kUnitHeadroom = 0x10000u;
     const std::uint64_t total_out = legacy.total_data_size;
     const bool streaming = (stream_out != nullptr);
+    // A 32-bit build cannot hold a whole output past its address space (the
+    // size would be truncated): only the streaming path reads such an entry.
+    if (!streaming && total_out > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() / 2u)) throw std::bad_alloc();
     std::vector<unsigned char> buf(kWindowPad + (streaming ? std::min<std::uint64_t>(kUnit + kUnitHeadroom, total_out)
                                                            : total_out), 0u);
     unsigned char* const window_base = buf.data() + kWindowPad;
     std::vector<unsigned char> record;   // streaming: the record being decoded
 
-    std::size_t pos = 0u;
-    std::size_t written = 0u;
+    ArcPos pos = 0u;             // 64-bit: a 32-bit build reads payloads past 4 GiB
+    std::uint64_t written = 0u;
     bool ok = true;
 
     // The LZ window is a single per-archive ring (FUN_08099050, obj+0x978) sized
@@ -9286,11 +9294,11 @@ static bool TryDecodeLegacyLzhd(
             cut_stream = true;
         }
 
-        const std::size_t block_off = static_cast<std::size_t>(pos);
+        const ArcPos block_off = pos;
         const std::uint8_t* block_in  = payload.Span(pos, stream_bytes);
         const std::uint32_t block_in_size = static_cast<std::uint32_t>(stream_bytes);
         if (block_in == nullptr) { ok = false; break; }
-        pos += static_cast<std::size_t>(stream_bytes);
+        pos += stream_bytes;
 
         // Native -cd LZ block decode (NzCdDecodeBlock): loops the block's 32 KB
         // chunks into the contiguous output. Handles pure-LZ -cd (recon output ==
@@ -9311,7 +9319,7 @@ static bool TryDecodeLegacyLzhd(
         std::uint32_t produced = 0u;
         if (!streaming) {
             produced = nzr::cd::NzCdDecodeStream(
-                block_in, block_in_size, window_base + written, block_cap,
+                block_in, block_in_size, window_base + static_cast<std::size_t>(written), block_cap,
                 ring.data(), ring_size, &ring_pos, static_cast<std::uint32_t>(written),
                 is_lzhds, lzhds_ctx_ptr, &lzhds_ctx_index,
                 &cd_pf_ctx, &cd_pf_lms1, &cd_pf_lms2, &cd_img);
@@ -9341,8 +9349,8 @@ static bool TryDecodeLegacyLzhd(
             produced = static_cast<std::uint32_t>(record.size());
         }
         if (NZ_ENV("NZOPT_TRACE_CD")) {
-            fprintf(stderr, "[LZHD] stream: in=%u cap=%u produced=%u written=%zu/%zu\n",
-                    block_in_size, block_cap, produced, written + produced, (size_t)total_out);
+            fprintf(stderr, "[LZHD] stream: in=%u cap=%u produced=%u written=%llu/%llu\n",
+                    block_in_size, block_cap, produced, (unsigned long long)(written + produced), (unsigned long long)total_out);
         }
         if (produced == 0u) { nzr::derr::SetAt(16u, block_off); ok = false; break; }   // header read past the stream end: -0x10
         if (!nzr::cd::NzCdLastStreamClean()) {
@@ -9354,7 +9362,7 @@ static bool TryDecodeLegacyLzhd(
             else nzr::derr::SetAt(5u, block_off);
             // The stream stopped on a malformed chunk: the original reports the
             // error here (code 5) and has flushed only the streams before it.
-            if (NZ_ENV("NZOPT_TRACE_CD")) fprintf(stderr, "[LZHD] stream stopped short: produced=%u written=%zu\n", produced, written);
+            if (NZ_ENV("NZOPT_TRACE_CD")) fprintf(stderr, "[LZHD] stream stopped short: produced=%u written=%llu\n", produced, (unsigned long long)written);
             ok = false; break;
         }
         if (streaming) (*stream_out)(record.data(), record.size());
@@ -9367,7 +9375,7 @@ static bool TryDecodeLegacyLzhd(
     // one count as written: a stream that produced nothing left `written` at the
     // boundary already; one that stopped short is dropped below.
     if (!ok) {
-        if (NZ_ENV("NZOPT_TRACE_CD")) fprintf(stderr, "[LZHD] reject: malformed block stream (written=%zu/%zu)\n", written, (size_t)total_out);
+        if (NZ_ENV("NZOPT_TRACE_CD")) fprintf(stderr, "[LZHD] reject: malformed block stream (written=%llu/%llu)\n", (unsigned long long)written, (unsigned long long)total_out);
         if (out_error_message) *out_error_message = "lzhd: malformed block stream";
         if (!streaming) out_data->assign(window_base, window_base + std::min<std::uint64_t>(written, total_out));
         return false;
@@ -9377,11 +9385,11 @@ static bool TryDecodeLegacyLzhd(
         // decode is diffable too (its prefix is still meaningful) -- not just a
         // full-size wrong-bytes one.
         FILE* f = fopen(dp, "wb");
-        if (f) { fwrite(window_base, 1, written, f); fclose(f); }
-        fprintf(stderr, "[LZHD] dumped %zu of %zu bytes to %s\n", written, (size_t)total_out, dp);
+        if (f) { fwrite(window_base, 1, static_cast<std::size_t>(written), f); fclose(f); }
+        fprintf(stderr, "[LZHD] dumped %llu of %llu bytes to %s\n", (unsigned long long)written, (unsigned long long)total_out, dp);
     }
     if (written != total_out) {
-        if (NZ_ENV("NZOPT_TRACE_CD")) fprintf(stderr, "[LZHD] reject: size mismatch written=%zu total=%zu\n", written, (size_t)total_out);
+        if (NZ_ENV("NZOPT_TRACE_CD")) fprintf(stderr, "[LZHD] reject: size mismatch written=%llu total=%llu\n", (unsigned long long)written, (unsigned long long)total_out);
         // Every stream decoded cleanly yet the output is short: the original has
         // flushed all of it (the last file cut short) and reports "Archive
         // corrupted. Unexpected end of file." instead of an error code.
@@ -9484,7 +9492,10 @@ static void ConfigureCmSideModels(nzr::audio::NzAudioPred& aud, nzr::audio::NzIm
 static bool DecodeLegacyCmChunk(const LegacyCnContext& legacy, OptimumOut* out_data, NzCmDecoder* cm,
                                 NzCmDecoder* cm_mirror, nzr::audio::NzAudioPred& aud,
                                 nzr::audio::NzImageModel& img, NzExeFilter& exe,
-                                const std::uint8_t* raw, std::size_t& pos, std::size_t stream_end) {
+                                const std::uint8_t* raw, std::size_t& pos, std::size_t stream_end,
+                                // Where raw[0] sits in the payload: TryDecodeLegacyCm hands
+                                // over one record at a time, and pad_from is a payload offset.
+                                ArcPos base = 0u) {
     bool ok = true;
         while (pos < stream_end) {
         if (pos + 4u > stream_end) { ok = false; break; }
@@ -9497,7 +9508,7 @@ static bool DecodeLegacyCmChunk(const LegacyCnContext& legacy, OptimumOut* out_d
         if (payload_size > stream_end - pos) { ok = false; break; }
         const std::uint8_t* payload = raw + pos;
         pos += payload_size;
-        if (pos > legacy.pad_from) { ok = false; break; }   // payload cut: the short end (see t_opt_pad_from)
+        if (base + pos > legacy.pad_from) { ok = false; break; }   // payload cut: the short end (see t_opt_pad_from)
 
         if (pos >= stream_end) { ok = false; break; }
         const std::uint8_t decr_param = raw[pos++];
@@ -10046,11 +10057,15 @@ static bool TryDecodeLegacyCm(
     out_data->Clear();
 
     if (legacy.legacy_method != 0x4bu || legacy.legacy_method_p0 != 7u) return false;
-    const ByteBuffer& payload_flat = legacy.PayloadFlat();
-    if (payload_flat.empty()) return false;
-
-    const auto* raw = payload_flat.data();
-    const std::size_t raw_len = payload_flat.size();
+    // The payload as a VIEW, read one record at a time: it used to be copied
+    // flat first (PayloadFlat), which cost the whole archive in memory and on a
+    // 32-bit build could not be done at all -- `t` of a 4.2 GB -cc archive
+    // stopped at once with "Out of memory!" while the self-check that `a` ran
+    // on the same archive, which already decodes record by record, passed.
+    const ByteView raw = legacy.Payload();
+    if (raw.empty()) return false;
+    const ArcPos raw_len = raw.size();
+    std::vector<std::uint8_t> rec;   // the current data record, reused
 
     // Create the CM decoder once; its state persists across all data chunks.
     NzCmDecoder* cm = NzCmCreate(legacy.cm_a_bits, legacy.cm_b_bits, legacy.cm_window_size);
@@ -10080,7 +10095,7 @@ static bool TryDecodeLegacyCm(
         cm_mirror = NzCmCreate(legacy.cm_a_bits, legacy.cm_b_bits, legacy.cm_window_size);
     out_data->Reserve(legacy.total_data_size);
     bool ok = true;
-    std::size_t pos = 0;
+    ArcPos pos = 0;
 
     // Set when a type-5/6/7 checksum record turns up mid-stream rather than in the
     // front metadata run (see the chunk_type != 0 branch below).
@@ -10153,20 +10168,28 @@ static bool TryDecodeLegacyCm(
                             chunk_type, inline_checksum);
                 }
             }
-            pos += static_cast<std::size_t>(chunk_size);
+            pos += chunk_size;
             continue;
         }
-        const std::size_t stream_end = pos + static_cast<std::size_t>(chunk_size);
-
-        ok = DecodeLegacyCmChunk(legacy, out_data, cm, cm_mirror, aud, img, exe, raw, pos, stream_end);
+        if (chunk_size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() / 2u)) throw std::bad_alloc();
+        rec.clear();
+        raw.AppendTo(&rec, pos, chunk_size);
+        if (rec.size() != chunk_size) { ok = false; break; }
+        std::size_t lpos = 0;
+        ok = DecodeLegacyCmChunk(legacy, out_data, cm, cm_mirror, aud, img, exe, rec.data(), lpos,
+                                 rec.size(), pos);
+        // A failure position the record recorded is relative to `rec`; the
+        // plain-vs-shifted rule (AdoptDecodeError) compares payload offsets.
+        if (!ok) nzr::derr::OffsetPos(pos);
+        pos += lpos;
     }
 
     NzCmDestroy(cm);
     if (cm_mirror) NzCmDestroy(cm_mirror);
 
     if (NZ_ENV("NZOPT_TRACE_TDO")) {
-        fprintf(stderr, "[TDCC] loop end: ok=%d pos=%zu raw_len=%zu out_data.size=%llu total_data_size=%llu\n",
-                ok ? 1 : 0, pos, raw_len, (unsigned long long)out_data->size(),
+        fprintf(stderr, "[TDCC] loop end: ok=%d pos=%llu raw_len=%llu out_data.size=%llu total_data_size=%llu\n",
+                ok ? 1 : 0, (unsigned long long)pos, (unsigned long long)raw_len, (unsigned long long)out_data->size(),
                 static_cast<unsigned long long>(legacy.total_data_size));
     }
     if (!ok) {
