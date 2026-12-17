@@ -1476,6 +1476,16 @@ enum class LegacyPayloadMode {
 // first half of fixing that; windowing the mapping is the second.
 using ArcPos = std::uint64_t;
 
+// The size of a buffer that holds a whole decoded output, which only the paths
+// without the sink use. A 32-bit build cannot hold one past its address space,
+// and casting the 64-bit size to size_t wrapped it: a 4.6 GB `-co` parallel
+// archive got a 337 MB buffer that the slices were then copied past (a crash in
+// `a`'s check and in `l`). Too big is "Out of memory!" instead.
+static std::size_t WholeOutputBytes(std::uint64_t n) {
+    if (n > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() / 2u)) throw std::bad_alloc();
+    return static_cast<std::size_t>(n);
+}
+
 class WindowedFile;
 
 // The main stream's data records, as one continuous byte space WITHOUT copying
@@ -4204,7 +4214,7 @@ bool AssembleParallelMultiFile(
         use_sink = psink::Publish(entries, std::move(streams), policy, quantum, family);
     }
     std::vector<unsigned char> assembled_store;
-    if (!use_sink) assembled_store.assign(static_cast<std::size_t>(total), 0);
+    if (!use_sink) assembled_store.assign(WholeOutputBytes(total), 0);
 
     const bool all = ParallelForEach(list.size(), [&](std::size_t idx) -> bool {
         const LegacyParallelStream& st = *list[idx];
@@ -4332,7 +4342,7 @@ bool TryAssembleParallelStore(
         return psink::Committed();
     }
 
-    std::vector<unsigned char> assembled(static_cast<std::size_t>(total_size), 0);
+    std::vector<unsigned char> assembled(WholeOutputBytes(total_size), 0);
     std::uint64_t covered = 0;
     for (const auto& kv : streams) {
         const LegacyParallelStream& st = kv.second;
@@ -5185,6 +5195,14 @@ bool DecodeLzpfMember(
         if (!allow_truncated || first_block_pos >= in_end) return false;
         first_stream_len = in_end - first_block_pos;
     }
+    // What a block is offered of its member. The header does not say how much a
+    // block consumes, so each used to be handed everything up to the member's end;
+    // over spliced records that range has to be gathered, the whole rest of the
+    // stream for every block. A block yields at most 0x8001 bytes, and no mode
+    // reads 256 KiB for that: a side stream is at most 65535 symbols of 16 bits, an
+    // opcode of the raw bytecode yields at least a byte, a sample a few bytes.
+    static constexpr ArcPos kMaxBlockInput = 0x40000u;
+    const auto block_input = [](ArcPos rest) { return static_cast<std::size_t>(std::min<ArcPos>(rest, kMaxBlockInput)); };
     // NZOPT_TRACE_LZPF=1 dumps one line per lzpf block (mode, size, prefilter
     // header fields) plus the decline point — the fastest way to tell whether a
     // failing member even reaches the stereo prefilter path.
@@ -5422,24 +5440,25 @@ bool DecodeLzpfMember(
                     nzr::derr::SetAt(lenient ? 2u : 3u, input_pos); decode_ok = false; break;
                 }
                 const std::size_t block_start_in_window = window_cursor;
-                const std::size_t avail_in = static_cast<std::size_t>(stream_data_end - input_pos);   // within one block
+                const std::size_t avail_in = block_input(stream_data_end - input_pos);
                 // `stream_data_end` is a header field: on a cut archive the block
                 // claims more input than the file holds. Decline instead of
                 // reading past the end -- which is what the old
                 // `bytes.data() + input_pos` did silently, and what the range
                 // request now makes visible by handing back nothing.
-                if (bytes.Span(input_pos, avail_in) == nullptr) {
+                const unsigned char* const pf_in = bytes.Span(input_pos, avail_in);
+                if (pf_in == nullptr) {
                     nzr::derr::SetAt(2u, input_pos); decode_ok = false; break;
                 }
                 const std::uint8_t pf_hdr = bytes[input_pos];
                 const std::uint32_t pf_channels = (pf_hdr >> 1u) % 3u;
                 const bool is_stereo_pf = (pf_channels != 0u);
                 const std::size_t pf_consumed = (uvar18 != 0u)
-                    ? lzpf_img.Decode(bytes.Span(input_pos, avail_in), avail_in,
+                    ? lzpf_img.Decode(pf_in, avail_in,
                                       window + block_start_in_window,
                                       static_cast<std::size_t>(block_out_size))
                     : nzr::lzpf::DecodePrefilterStream(
-                          bytes.Span(input_pos, avail_in), avail_in,
+                          pf_in, avail_in,
                           window + block_start_in_window,
                           static_cast<std::size_t>(block_out_size),
                           is_stereo_pf, &pf_ctx,
@@ -5626,11 +5645,12 @@ bool DecodeLzpfMember(
                     static_cast<std::uint16_t>(bytes[input_pos]) |
                     (static_cast<std::uint16_t>(bytes[input_pos + 1u]) << 8u);
                 input_pos += 2u;
-                const std::size_t arith_size = static_cast<std::size_t>(stream_data_end - input_pos);   // within one block
-                if (bytes.Span(input_pos, arith_size) == nullptr) { nzr::derr::SetAt(2u, input_pos); decode_ok = false; break; }
+                const std::size_t arith_size = block_input(stream_data_end - input_pos);
+                const unsigned char* const arith_in = bytes.Span(input_pos, arith_size);
+                if (arith_in == nullptr) { nzr::derr::SetAt(2u, input_pos); decode_ok = false; break; }
                 bytecode.assign(side_count + 16u, 0);
                 const std::size_t consumed = nzr::lzpf::DecodeArithBuffer(
-                    bytes.Span(input_pos, arith_size), arith_size,
+                    arith_in, arith_size,
                     bytecode.data(), side_count, /*max_len=*/12);
                 if (consumed == 0 || consumed > arith_size) {
                     if (!lenient) { nzr::derr::SetAt(6u, input_pos); decode_ok = false; break; }
@@ -5641,7 +5661,7 @@ bool DecodeLzpfMember(
                 bc_ptr = bytecode.data();
                 bc_len = side_count;
             } else {  // mode_lz77_raw
-                bc_len = static_cast<std::size_t>(stream_data_end - input_pos);   // within one block
+                bc_len = block_input(stream_data_end - input_pos);
                 bc_ptr = bytes.Span(input_pos, bc_len);
                 if (bc_ptr == nullptr) { nzr::derr::SetAt(2u, input_pos); decode_ok = false; break; }
                 raw_consumed_ptr = &raw_consumed;
@@ -7374,7 +7394,7 @@ bool TryParseLegacyCnArchive(
                             p += csz;
                         }
                         bool use_sink = psink::Available();
-                        ByteBuffer assembled = use_sink ? ByteBuffer() : ByteBuffer::Uninitialized(static_cast<std::size_t>(total_data_size));
+                        ByteBuffer assembled = use_sink ? ByteBuffer() : ByteBuffer::Uninitialized(WholeOutputBytes(total_data_size));
                         std::vector<std::atomic<bool>> slice_done(ps.size());
                         for (auto& d : slice_done) d.store(false, std::memory_order_relaxed);
                         bool all_ok = parse_ok && !ps.empty();
@@ -7410,31 +7430,19 @@ bool TryParseLegacyCnArchive(
                         if (use_sink) { use_sink = all_ok && publish_single(plist, pdest); if (!use_sink && assembled.empty()) all_ok = false; }
                         if (all_ok) all_ok = ParallelForEach(plist.size(), [&](std::size_t idx) -> bool {
                             PStream& s = *plist[idx];
-                            // One record (the usual case) is decoded in place; several are
-                            // concatenated first.
-                            //
-                            // A SpliceMap would save this copy (the whole compressed slice:
-                            // 78 MB per worker on a 1.2 GB -cf container, 155 MB on a
-                            // 2.5 GB -cF one) -- but not here. lzpf asks for "the rest of
-                            // the member" as one range on every block (`arith_size`, and
-                            // `bc_len` in the raw-bytecode mode), and a spliced range that
-                            // straddles records is GATHERED: 78 MB re-assembled per block,
-                            // measured at ~100x slower. Saving it needs a bound on what a
-                            // block can consume, which the block header does not carry.
-                            std::vector<unsigned char> payload;
-                            ArcPos plen = 0;
-                            for (const auto& c : s.chunks) plen += c.second;
+                            // One record is decoded in place; several through a map that
+                            // joins them without a copy (a block asks for a bounded range,
+                            // kMaxBlockInput, gathered only where it crosses records).
+                            // Concatenating them held every worker's compressed slice at
+                            // once: 4.3 GB for a DVD image, "Out of memory!" on 32 bits.
+                            SpliceMap joined;
                             const bool in_place = (s.chunks.size() == 1u);
-                            if (!in_place) {
-                                payload.reserve(static_cast<std::size_t>(plen));
-                                for (const auto& c : s.chunks)
-                                    bytes.AppendTo(&payload, c.first, c.second);
-                            }
-                            const ByteView pin = in_place ? bytes : ByteView(payload);
+                            if (!in_place) for (const auto& c : s.chunks) joined.Add(c.first, c.second);
+                            const ByteView pin = in_place ? bytes : bytes.Spliced(&joined);
                             // ArcPos: `pbeg` is a FILE offset when the record is
                             // decoded in place, so a >4 GB archive wraps it.
                             const ArcPos pbeg = in_place ? s.chunks.front().first : 0u;
-                            const ArcPos plen_in = in_place ? s.chunks.front().second : payload.size();
+                            const ArcPos plen_in = in_place ? s.chunks.front().second : joined.total;
                             const ArcPos pend = in_place ? pbeg + plen_in : 0u;
                             const ChecksumMode cm = s.cmode;
                             const std::uint32_t cv = s.cval;
@@ -7618,7 +7626,7 @@ bool TryParseLegacyCnArchive(
                         }
                         bool use_sink = psink::Available();
                         std::vector<unsigned char> assembled(
-                            use_sink ? std::size_t{0} : static_cast<std::size_t>(total_data_size), 0);
+                            use_sink ? std::size_t{0} : WholeOutputBytes(total_data_size), 0);
                         bool all_ok = parse_ok && !ps.empty();
                         static constexpr std::size_t kCdWindowPad = 16u;
                         static constexpr std::size_t kCdOutUnit = 0x100000u;      // rolling unit = the sink's quantum
@@ -7877,7 +7885,7 @@ bool TryParseLegacyCnArchive(
                                         nzr::cd::NzLzhdsInitCtxTable(ctx.data());
                                         ctx_ptr = ctx.data();
                                     }
-                                    dst->assign(static_cast<std::size_t>(out_size), 0u);
+                                    dst->assign(WholeOutputBytes(out_size), 0u);
                                     std::size_t written = 0u;
                                     nzr::audio::NzImageModel s_img;
                                     s_img.Configure(0x02u, 16u, 16u, true);
@@ -7979,7 +7987,7 @@ bool TryParseLegacyCnArchive(
                     if (ParseLegacyParallelStreams(bytes, &pstreams) && pstreams.size() > 1u) {
                         bool use_sink = psink::Available();
                         std::vector<unsigned char> assembled(
-                            use_sink ? std::size_t{0} : static_cast<std::size_t>(total_data_size), 0);
+                            use_sink ? std::size_t{0} : WholeOutputBytes(total_data_size), 0);
                         bool all_ok = true;
                         std::vector<const LegacyParallelStream*> plist;
                         std::vector<std::pair<std::uint64_t, std::uint64_t>> pranges;
@@ -8231,7 +8239,7 @@ bool TryParseLegacyCnArchive(
                         };
                         bool use_sink = psink::Available();
                         std::vector<unsigned char> assembled(
-                            use_sink ? std::size_t{0} : static_cast<std::size_t>(total_data_size), 0);
+                            use_sink ? std::size_t{0} : WholeOutputBytes(total_data_size), 0);
                         bool all_ok = parse_ok && !ps.empty() && popt_window_capacity != 0u;
                         std::vector<POptStream*> plist;
                         std::vector<std::pair<std::uint64_t, std::uint64_t>> pranges;
@@ -15321,7 +15329,10 @@ bool LegacyWriteStoreStream(std::vector<unsigned char>& out, unsigned stream, co
                             std::uint64_t window, ChecksumMode ckmode, const CliOptions& options,
                             bool with_header, bool last_stream, std::ostream& os, EncodeStatus& status, std::uint64_t* read_ms, EncodeCodec& codec,
                             std::ostream* live_os = nullptr,
-                            const std::function<void(const unsigned char*, std::size_t)>* drain = nullptr) {
+                            const std::function<void(const unsigned char*, std::size_t)>* drain = nullptr,
+                            bool whole_records = false) {
+    // `whole_records` (the concurrent writer): every call of `drain` carries whole
+    // records, because another stream's may go into the file between two calls.
     // `drain` (the serial writer): after each block what `out` holds goes to it and
     // `out` is emptied, so the stream is never held whole (264 MiB for `a -cn` of
     // 128 MB, the original 129); a stored block goes to it straight from `block`.
@@ -15693,7 +15704,7 @@ bool LegacyWriteStoreStream(std::vector<unsigned char>& out, unsigned stream, co
             const std::vector<unsigned char>& data = chunked ? payload : block;
             std::vector<unsigned char> hdr; WriteLegacyRecordHeader(&hdr, 0u, stream, data.size());
             out.insert(out.end(), hdr.begin(), hdr.end());
-            if (drain != nullptr) {
+            if (drain != nullptr && !whole_records) {
                 (*drain)(out.data(), out.size()); out.clear();
                 (*drain)(data.data(), data.size());
             } else {
@@ -15867,6 +15878,20 @@ static SelfCheckOutcome SelfCheckStructure(const fs::path& path, const std::vect
     try {
         nzr::derr::Clear();
         LegacyCnContext ctx;
+        // Through the sink, which tests and drops what it decodes: without it
+        // the parser assembles the whole output in memory just to give back
+        // the entries (8 GB for a 4.6 GB `-co` image on 64 bits).
+        CliOptions o;
+        o.command = Command::kTest;
+        o.archive_path = NativeBytesFromPath(path);
+        o.no_filename_ext = true;
+        struct NullBuf : std::streambuf {
+            int overflow(int c) override { return c == EOF ? 0 : c; }
+            std::streamsize xsputn(const char*, std::streamsize n) override { return n; }
+        } null_buf;
+        std::ostream quiet(&null_buf);
+        psink::Configure(o, /*test_mode=*/true, quiet, fs::path("."), /*force=*/true);
+        struct SinkEnd { ~SinkEnd() { psink::Reset(); } } sink_end;
         if (!TryParseLegacyCnArchive(NativeBytesFromPath(path), &ctx, &err)) {
             if (err == "Out of memory!") { out.verdict = SelfCheckOutcome::kSkipped; out.reason = "not enough memory to read it back"; return out; }
             return fail("it does not open (" + err + ")");
@@ -15941,10 +15966,14 @@ static void SelfCheckInjectFault(const fs::path& path, const std::vector<nzr::se
 // The worker streams of a -pN container compressed concurrently (see the call in
 // RunAddStoreContainer), with everything the one-thread run decides by ORDER kept:
 //
-// * The write order is the serial one: worker N-1's header, then workers 1..N-1,
-//   then worker 0. Jobs are handed out in that processing order P = [1..N-1, 0]
-//   and the main thread writes each body as soon as the ones before it in P are
-//   written, so at most the unwritten suffix is held in memory.
+// * Worker N-1's header goes first; then each worker writes its records as it
+//   produces them, whole, under one lock -- as the original does (quirk 14), so
+//   the order in which the streams' records alternate follows the scheduler, and
+//   no more than a block per worker is held. Within a stream the records are
+//   those of the serial run, in its order. (Until v0.18.6-pre the streams were
+//   written one after another, which held nearly the whole archive in memory:
+//   5 to 15 GB for a DVD image, and "Out of memory!" in a 32-bit build.)
+//   Jobs are handed out in the serial processing order P = [1..N-1, 0].
 // * Quirk 56: the text detector's word-continuation table is filled the first
 //   time the dictionary transform runs in the process, and the original's serial
 //   order is P (measured: -p3 -t1, text in worker 0 / 1 / 2 / all, 20/20
@@ -15955,23 +15984,31 @@ static void SelfCheckInjectFault(const fs::path& path, const std::vector<nzr::se
 //   have finished without doing so. Jobs start in P order, so every job it waits
 //   for is already running: no deadlock, and no work is repeated.
 // * The permanent console lines of a job ("Cannot open:", "Error: cannot read")
-//   go to its own buffer and are replayed, in P order, just before its body is
-//   written; the status redraws go straight to the console under EncodeStatus's
+//   go to its own buffer and are replayed, in P order, once it has finished; the status redraws go straight to the console under EncodeStatus's
 //   lock (they are timing-dependent in the original too, quirk 58).
 // * A failure is the FIRST in P order, as serially: the lines up to and including
 //   that job's are shown and the caller declines. An exception is rethrown the
 //   same way.
 // * The BWT read-back's own thread pool is held at one thread meanwhile.
-template <class RangeOf, class TimedWrite>
+template <class RangeOf>
 static bool RunWorkersConcurrently(unsigned workers, unsigned pool, const RangeOf& range_of,
                                    const std::vector<EncodeSource>& sources, const std::vector<std::uint64_t>& start,
                                    std::uint64_t window, ChecksumMode ckmode, const CliOptions& options,
                                    std::ostream& os, EncodeStatus& status, std::uint64_t* read_ms,
-                                   std::vector<EncodeCodec>& codecs, const TimedWrite& timed_write) {
+                                   std::vector<EncodeCodec>& codecs, std::ostream& out, std::uint64_t* write_ms) {
+    std::mutex write_mu;   // `out` and everything behind it (CRC, live self-check)
+    std::chrono::steady_clock::duration drained{};
+    const std::function<void(const unsigned char*, std::size_t)> drain = [&](const unsigned char* d, std::size_t n) {
+        if (n == 0u) return;
+        std::lock_guard<std::mutex> lk(write_mu);
+        const auto t0 = std::chrono::steady_clock::now();
+        out.write(reinterpret_cast<const char*>(d), static_cast<std::streamsize>(n));
+        drained += std::chrono::steady_clock::now() - t0;
+    };
     {
         std::vector<unsigned char> hdr_only;
         LegacyWriteStreamHeader(hdr_only, workers - 1u, window, ckmode, codecs[workers - 1u]);
-        timed_write(hdr_only);
+        drain(hdr_only.data(), hdr_only.size());
     }
     (void)LegacyLocalUtcOffsetSeconds();   // fixed once, before any worker stamps a file
     std::vector<unsigned> order;
@@ -16036,17 +16073,17 @@ static bool RunWorkersConcurrently(unsigned workers, unsigned pool, const RangeO
             try {
                 j.ok = LegacyWriteStoreStream(j.body, k, sources, start, r.first, r.second, window, ckmode, options,
                                               k != workers - 1u, k == workers - 1u, j.lines, status, &j.read_ms,
-                                              codecs[k], &os);
+                                              codecs[k], &os, &drain, true);
+                if (j.ok) drain(j.body.data(), j.body.size());   // what followed the last block
             } catch (...) {
                 j.err = std::current_exception();
                 j.ok = false;
             }
             nzr::lzhd_enc::SetThreadDictTableView(nullptr);
+            std::vector<unsigned char>().swap(j.body);
             // The engines are done with once the stream is compressed (issue #2
-            // item 6): released here, by the worker that owns them, and not when
-            // the stream's turn to be written comes -- a stream that finished
-            // early kept its window and tables (the -cF hash alone is 64 MB)
-            // while it waited behind a slower one. Quirk 56's inheritance passes
+            // item 6): released here, by the worker that owns them (the -cF hash
+            // alone is 64 MB). Quirk 56's inheritance passes
             // flags only (set_at/done_at), nothing these hold. `expected`, what
             // the self-check needs, stays.
             codecs[k].ReleaseEngines();
@@ -16071,10 +16108,10 @@ static bool RunWorkersConcurrently(unsigned workers, unsigned pool, const RangeO
             if (!lines.empty()) status.Line(os, lines);
             if (j.err) { fail_err = j.err; break; }
             if (!j.ok) { failed = true; break; }
-            timed_write(j.body);
-            std::vector<unsigned char>().swap(j.body);   // the engines went when the worker finished
         }
     }
+    out.flush();
+    *write_ms += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(drained).count());
     NzBwtSetThreadCount(DecodeThreadCount());
     bool any_set = entry0;
     for (std::size_t i = 0; i < order.size(); ++i) any_set = any_set || (set_at[i] != 0);
@@ -16294,6 +16331,15 @@ int RunAddStoreContainer(const CliOptions& options, std::vector<EncodeSource> so
         std::error_code ec;
         fs::remove(write_path, ec);
     };
+    // A throw out of the compression (bad_alloc in a 32-bit build, which main()
+    // reports as "Out of memory!") used to leave the half-written archive behind,
+    // where `t` then read 0 bytes. The original runs out of memory before it
+    // writes anything and leaves no file; so does this, by removing it on the way out.
+    struct DiscardOnThrow {
+        decltype(discard_output)& discard;
+        int entry = std::uncaught_exceptions();
+        ~DiscardOnThrow() { if (std::uncaught_exceptions() > entry) discard(); }
+    } discard_on_throw{discard_output};
     // Everything that goes into the file passes this tee, which keeps its CRC-64:
     // the self-check run during the compression compares it with the file on
     // disk once it is closed (the decoders saw the bytes on their way out).
@@ -16497,8 +16543,8 @@ int RunAddStoreContainer(const CliOptions& options, std::vector<EncodeSource> so
         }
     }
     // The worker streams are independent, so with more than one thread they are
-    // compressed concurrently and written in the SAME order as below, which keeps
-    // the archive byte-identical to the one-thread run. The pool is T = min(-t,
+    // compressed concurrently, each writing its records as they come (the streams
+    // are those of the one-thread run; how they alternate is not, quirk 14). The pool is T = min(-t,
     // host) threads, at most one per worker; NZ_THREADS may set it (tests and
     // timings). The worker COUNT never follows it -- that changes the archive.
     // The store gains nothing (it is I/O), and total == 0 has its own order.
@@ -16512,7 +16558,7 @@ int RunAddStoreContainer(const CliOptions& options, std::vector<EncodeSource> so
     }
     if (workers > 1u && pool > 1u && total != 0u && p0 != 0u) {
         if (!RunWorkersConcurrently(workers, pool, range_of, sources, start, window, ckmode, options, os, status,
-                                    &read_ms, codecs, timed_write))
+                                    &read_ms, codecs, out, &write_ms))
             return decline();
     } else if (workers == 1u) {
         std::vector<unsigned char> body;
@@ -16963,6 +17009,21 @@ int RunList(const CliOptions& options, std::ostream& os) {
         // are the PE stub's, not the archive magic.
         if (open_error != ArchiveOpenError::kCannotOpen) {
             LegacyCnContext legacy_cn;
+            // The parse decodes the payload; `l` shows none of it. Through a
+            // silent test sink it is dropped as it comes instead of assembled
+            // whole: a 32-bit build answered "Out of memory!" to a 4.6 GB
+            // archive, and a 64-bit one held its whole content.
+            struct NullBuf : std::streambuf {
+                int overflow(int c) override { return c == EOF ? 0 : c; }
+                std::streamsize xsputn(const char*, std::streamsize n) override { return n; }
+            } null_buf;
+            std::ostream quiet(&null_buf);
+            CliOptions o;
+            o.command = Command::kTest;
+            o.archive_path = options.archive_path;
+            o.no_filename_ext = true;
+            psink::Configure(o, /*test_mode=*/true, quiet, fs::path("."), /*force=*/true);
+            struct SinkEnd { ~SinkEnd() { psink::Reset(); } } sink_end;
             if (TryParseLegacyCnArchive(options.archive_path, &legacy_cn, &legacy_error)) {
                 return RunLegacyCnList(options, legacy_cn, os);
             }

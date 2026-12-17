@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # parallel_determinism.sh -- `a` compresses the -pN worker streams on several
-# threads and must write the same archive as on one.
+# threads and must write the same STREAMS as on one: the same records in the same
+# order within each stream. How the streams' records alternate follows the
+# scheduler, as in the original (quirk 14), so archives are compared with
+# same_streams.py ("==" below), not with cmp.
 #
 # The worker COUNT is part of the format (it is -pN, or the automatic split's
 # min(-t, host) from 8 MB), and so is the thread count the ENGINES see (-t: above
@@ -61,6 +64,7 @@ tail -c 1400000 q/T > in/zz_text2.txt
 printf 'unreadable\n' > in/noread; chmod 000 in/noread
 [ -r in/noread ] && rm -f in/noread   # running as root: no unreadable file then
 
+same() { python3 "$HERE/tests/encode/same_streams.py" "$1" "$2" > /dev/null 2>&1; }
 pass=0; fail=0
 ok()  { pass=$((pass+1)); }
 bad() { fail=$((fail+1)); echo "FAIL $*"; }
@@ -71,23 +75,35 @@ enc() {   # out.nz, then the env/switch words: runs `a` with the check off, cons
     env NZ_NO_SELFCHECK=1 "$@" "$out" in </dev/null > "$out.con" 2>&1
 }
 
+# the comparison must be able to say no: one byte flipped, one cut
+enc k1.nz NZ_THREADS=1 "$OURS" a -cf -r -y -p4 -t4
+python3 -c "
+d = bytearray(open('k1.nz', 'rb').read()); d[len(d) // 2] ^= 1; open('k2.nz', 'wb').write(d); open('k3.nz', 'wb').write(d[:-1])"
+same k1.nz k1.nz && ! same k1.nz k2.nz && ! same k1.nz k3.nz && ok || bad "same_streams.py does not tell a changed archive"
+alternated=0
 # ---------------------------------------------------------------- a-d
 for c in cf cF cd cD co cO cc; do
     A="$OURS a -$c -r -y"
     enc s1.nz NZ_THREADS=1 $A -p4 -t4
     enc s4.nz $A -p4 -t4
     if [ ! -s s1.nz ]; then bad "-$c: no serial archive: $(tail -2 s1.nz.con)"; continue; fi
-    cmp -s s1.nz s4.nz && [ "$(footer s1.nz.con)" = "$(footer s4.nz.con)" ] && ok || bad "a -$c: -p4 -t4 differs from its pool of one"
+    same s1.nz s4.nz && [ "$(footer s1.nz.con)" = "$(footer s4.nz.con)" ] && ok || bad "a -$c: -p4 -t4 differs from its pool of one"
+    python3 "$HERE/tests/encode/same_streams.py" --alternates s1.nz && bad "a -$c: the pool of one interleaves its streams"
+    python3 "$HERE/tests/encode/same_streams.py" --alternates s4.nz && alternated=$((alternated+1))
+    rm -rf xs; mkdir xs; (cd xs && "$OURS" x -y ../s4.nz >/dev/null 2>&1); diff -r --exclude=noread in xs/in >/dev/null 2>&1 && ok || bad "a -$c: -p4 -t4 does not extract to its input"
     enc u1.nz NZ_THREADS=1 $A -t4
     enc u4.nz $A -t4
-    cmp -s u1.nz u4.nz && ok || bad "b -$c: the automatic split at -t4 differs from its pool of one"
-    for run in 2 3; do enc r$run.nz $A -t4; cmp -s u4.nz r$run.nz && ok || bad "c -$c: -t4 run $run differs"; done
-    enc m1.nz MALLOC_PERTURB_=85 $A -t4;  cmp -s u4.nz m1.nz && ok || bad "c -$c: MALLOC_PERTURB_=85 changes the archive"
-    enc m2.nz MALLOC_ARENA_MAX=1 $A -t4;  cmp -s u4.nz m2.nz && ok || bad "c -$c: MALLOC_ARENA_MAX=1 changes the archive"
+    same u1.nz u4.nz && ok || bad "b -$c: the automatic split at -t4 differs from its pool of one"
+    for run in 2 3; do enc r$run.nz $A -t4; same u4.nz r$run.nz && ok || bad "c -$c: -t4 run $run differs"; done
+    enc m1.nz MALLOC_PERTURB_=85 $A -t4;  same u4.nz m1.nz && ok || bad "c -$c: MALLOC_PERTURB_=85 changes the archive"
+    enc m2.nz MALLOC_ARENA_MAX=1 $A -t4;  same u4.nz m2.nz && ok || bad "c -$c: MALLOC_ARENA_MAX=1 changes the archive"
     rm -f sc.nz
     NZ_TRACE_SELFCHECK=1 $A -p4 -t4 sc.nz in </dev/null > sc.con 2>&1
-    grep -aq '^\[selfcheck\] ok ' sc.con && cmp -s sc.nz s1.nz && ok || bad "d -$c: $(grep -a 'selfcheck\|Self-check' sc.con | head -2)"
+    grep -aq '^\[selfcheck\] ok ' sc.con && same sc.nz s1.nz && ok || bad "d -$c: $(grep -a 'selfcheck\|Self-check' sc.con | head -2)"
 done
+
+[ $alternated -gt 0 ] && ok || bad "no archive's streams alternate -- the concurrent writer was not exercised"
+echo "  $alternated of 7 -p4 -t4 archives have streams that alternate"
 
 # ---------------------------------------------------------------- e: quirk 56
 have_orig=0; [ -x "$ORIG" ] && have_orig=1
@@ -98,8 +114,8 @@ for c in cd cD co cO cc; do
         NZ_NO_SELFCHECK=1 NZ_THREADS=1 "$OURS" a -$c -p3 -t3 q1.nz q/$f.bin </dev/null >/dev/null 2>&1
         NZ_NO_SELFCHECK=1 "$OURS" a -$c -p3 -t3 q3.nz q/$f.bin </dev/null >/dev/null 2>&1
         NZ_NO_SELFCHECK=1 NZ_TEST_Q56_ISOLATED=1 "$OURS" a -$c -p3 -t3 qi.nz q/$f.bin </dev/null >/dev/null 2>&1
-        [ -s q1.nz ] && cmp -s q1.nz q3.nz && ok || bad "e -$c $f: -p3 -t3 differs from its pool of one"
-        cmp -s q1.nz qi.nz || sensitive=$((sensitive+1))
+        [ -s q1.nz ] && same q1.nz q3.nz && ok || bad "e -$c $f: -p3 -t3 differs from its pool of one"
+        same q1.nz qi.nz || sensitive=$((sensitive+1))
         if [ $have_orig = 1 ]; then
             rm -f qo.nz
             env -i PATH=/usr/bin:/bin "$ORIG" a -$c -p3 -t1 qo.nz q/$f.bin </dev/null >/dev/null 2>&1
