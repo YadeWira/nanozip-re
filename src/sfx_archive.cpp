@@ -4141,6 +4141,12 @@ bool ParallelForEach(std::size_t n, const std::function<bool(std::size_t)>& fn) 
     return ok;
 }
 
+// The two extra arguments of a multi-file stream decoder. `emit` non-null: hand
+// the output over as it is produced (and leave `dst` alone); `rewind` puts the
+// sink back to the stream's start before a decode is begun again.
+using PmfEmit = std::function<void(const unsigned char*, std::size_t)>;
+using PmfRewind = std::function<void()>;
+
 template <class DecodeStreamFn>
 bool AssembleParallelMultiFile(
     const ByteView& bytes,
@@ -4237,8 +4243,33 @@ bool AssembleParallelMultiFile(
                 psink::SetLastRecordStart(idx, off);
             }
             const auto accept_all = [](const std::vector<unsigned char>&) { return true; };
+            if (psink::AcceptsIncremental()) {
+                // Rolling: the stream's output goes to the files as the decoder
+                // produces it and never exists whole, which is what the original's
+                // worker does. Holding it made `t -cf` of 1.5 GB in six files cost
+                // 3.1 GB where the original needs 0.6. Never more than the stream
+                // declares: an overrunning tail is dropped, as the resize below does.
+                std::uint64_t streamed = 0;
+                const std::function<void(const unsigned char*, std::size_t)> emit =
+                    [idx, stream_out, &streamed](const unsigned char* p, std::size_t n) {
+                        if (streamed >= stream_out) return;
+                        const std::uint64_t room = stream_out - streamed;
+                        const std::size_t take = n < room ? n : static_cast<std::size_t>(room);
+                        psink::StreamWrite(idx, p, take);
+                        streamed += take;
+                    };
+                // A decoder that has to start the stream over (a faster path that
+                // turned out not to fit) puts the sink's cursor back first.
+                const std::function<void()> rewind = [idx, &streamed]() { psink::StreamRewind(idx); streamed = 0; };
+                std::vector<unsigned char> unused;
+                const bool okd = decode_stream(st.chunks, stream_out, accept_all, &unused, &emit, &rewind) &&
+                                 streamed == stream_out;
+                const bool clean = !okd && nzr::derr::Current().code == 0u && nzr::derr::Current().fatal_id == 0u;
+                psink::StreamEnd(idx, nullptr, streamed, okd, clean, streamed);
+                return okd;
+            }
             std::vector<unsigned char> decoded;
-            bool okd = decode_stream(st.chunks, stream_out, accept_all, &decoded);
+            bool okd = decode_stream(st.chunks, stream_out, accept_all, &decoded, nullptr, nullptr);
             if (decoded.size() > stream_out) decoded.resize(static_cast<std::size_t>(stream_out));
             std::uint64_t received = decoded.size();
             if (policy == psink::Policy::kStore) decoded.resize(static_cast<std::size_t>(stream_out));   // zero-padded, as the original writes it
@@ -4261,7 +4292,7 @@ bool AssembleParallelMultiFile(
             return true;
         };
         std::vector<unsigned char> decoded;
-        if (!decode_stream(st.chunks, stream_out, accept, &decoded)) return false;
+        if (!decode_stream(st.chunks, stream_out, accept, &decoded, nullptr, nullptr)) return false;
         if (!accept(decoded)) return false;
         std::uint64_t cursor = 0;
         for (const LegacyParallelSlice& sl : st.slices) {
@@ -6819,7 +6850,8 @@ bool TryParseLegacyCnArchive(
                     [&](const std::vector<std::pair<ArcPos, ArcPos>>& chunks,
                         std::uint64_t out_size,
                         const std::function<bool(const std::vector<unsigned char>&)>&,
-                        std::vector<unsigned char>* dst) {
+                        std::vector<unsigned char>* dst, const PmfEmit*, const PmfRewind*) {
+                        // kStore never rolls (psink::AcceptsIncremental), so no emit here.
                         *dst = ConcatParallelChunks(bytes, chunks);
                         if (dst->size() > out_size) dst->resize(static_cast<std::size_t>(out_size));
                         return psink::Available() || psink::Committed() || dst->size() == out_size;
@@ -7835,7 +7867,7 @@ bool TryParseLegacyCnArchive(
                                 [&](const std::vector<std::pair<ArcPos, ArcPos>>& chunks,
                                     std::uint64_t out_size,
                                     const std::function<bool(const std::vector<unsigned char>&)>&,
-                                    std::vector<unsigned char>* dst) {
+                                    std::vector<unsigned char>* dst, const PmfEmit* emit, const PmfRewind*) {
                                     LegacyCnContext sub;
                                     sub.legacy_method = method;
                                     sub.legacy_method_p0 = method_p0;
@@ -7851,7 +7883,7 @@ bool TryParseLegacyCnArchive(
                                     }
                                     sub.data = std::move(subdata);
                                     std::string err;
-                                    OptimumOut dst_out(dst);
+                                    OptimumOut dst_out = emit != nullptr ? OptimumOut(*emit) : OptimumOut(dst);
                                     return TryDecodeLegacyCm(sub, &dst_out, &err);
                                 },
                                 &assembled, psink::Available(), psink::Policy::kProduced, 0u, psink::Family::kCm,
@@ -7867,7 +7899,7 @@ bool TryParseLegacyCnArchive(
                                 [&](const std::vector<std::pair<ArcPos, ArcPos>>& chunks,
                                     std::uint64_t out_size,
                                     const std::function<bool(const std::vector<unsigned char>&)>&,
-                                    std::vector<unsigned char>* dst) {
+                                    std::vector<unsigned char>* dst, const PmfEmit* emit, const PmfRewind*) {
                                     // Ring from the OWNING stream's p1 (found by
                                     // its chunk list; see LegacyCdRingUnitsFromP1).
                                     std::uint8_t sp1 = static_cast<std::uint8_t>(method_p1);
@@ -7885,12 +7917,53 @@ bool TryParseLegacyCnArchive(
                                         nzr::cd::NzLzhdsInitCtxTable(ctx.data());
                                         ctx_ptr = ctx.data();
                                     }
-                                    dst->assign(WholeOutputBytes(out_size), 0u);
-                                    std::size_t written = 0u;
                                     nzr::audio::NzImageModel s_img;
                                     s_img.Configure(0x02u, 16u, 16u, true);
                                     nzr::lzpf::PrefilterContext s_pf; s_pf.Configure(s_is_lzhds ? 32u : 8u, 3u);
                                     nzr::lzpf::LmsObject s_lms1{}, s_lms2{}; s_lms1.Init(); s_lms2.Init();
+                                    if (emit != nullptr) {
+                                        // Rolling, as the single-file -cd/-cD path does: a
+                                        // unit of output at a time through a small buffer.
+                                        // NzCdDecodeStream stops STARTING chunks at `soft`
+                                        // and a started chunk (at most 0x8000 bytes) has the
+                                        // headroom to finish, so a unit edge never cuts one;
+                                        // the ring and the model state live across the calls,
+                                        // so the units decode byte-for-byte as one call.
+                                        constexpr std::size_t kUnit = 0x100000u, kHeadroom = 0x10000u, kPad = 16u;
+                                        const std::size_t cap = static_cast<std::size_t>(
+                                            std::min<std::uint64_t>(kUnit + kHeadroom, out_size ? out_size : 1u));
+                                        std::vector<unsigned char> win(kPad + cap, 0u);
+                                        unsigned char* const w = win.data() + kPad;
+                                        std::uint64_t done = 0u;
+                                        for (const auto& c : chunks) {
+                                            if (done >= out_size) break;
+                                            const std::uint8_t* blk_in = bytes.Span(c.first, c.second);
+                                            if (blk_in == nullptr) return false;
+                                            std::size_t in_off = 0u;
+                                            while (in_off < c.second && done < out_size) {
+                                                const std::uint64_t room = std::min<std::uint64_t>(cap, out_size - done);
+                                                const std::uint32_t blk_cap = static_cast<std::uint32_t>(room);
+                                                const std::uint32_t blk_soft = room > kHeadroom
+                                                    ? static_cast<std::uint32_t>(room - kHeadroom) : blk_cap;
+                                                std::size_t consumed = 0u;
+                                                const std::uint32_t produced = nzr::cd::NzCdDecodeStream(
+                                                    blk_in + in_off, c.second - in_off, w, blk_cap,
+                                                    ring.data(), ring_size, &ring_pos,
+                                                    static_cast<std::uint32_t>(done),
+                                                    s_is_lzhds, ctx_ptr, &ctx_index,
+                                                    &s_pf, &s_lms1, &s_lms2, &s_img, blk_soft, &consumed);
+                                                if (produced == 0u) return false;
+                                                (*emit)(w, produced);
+                                                done += produced;
+                                                progress::Add(produced);
+                                                if (consumed == 0u) break;
+                                                in_off += consumed;
+                                            }
+                                        }
+                                        return done == out_size;
+                                    }
+                                    dst->assign(WholeOutputBytes(out_size), 0u);
+                                    std::size_t written = 0u;
                                     for (const auto& c : chunks) {
                                         if (written >= out_size) break;
                                         const std::uint32_t produced = nzr::cd::NzCdDecodeStream(
@@ -7919,7 +7992,43 @@ bool TryParseLegacyCnArchive(
                                 [&](const std::vector<std::pair<ArcPos, ArcPos>>& chunks,
                                     std::uint64_t out_size,
                                     const std::function<bool(const std::vector<unsigned char>&)>&,
-                                    std::vector<unsigned char>* dst) {
+                                    std::vector<unsigned char>* dst, const PmfEmit* emit, const PmfRewind* rewind) {
+                                    if (emit != nullptr && chunks.size() > 1u) {
+                                        // One record at a time straight out of the archive, the
+                                        // decoder's state carried across them, as the single-file
+                                        // path does: every record our writer and the original's
+                                        // emit holds whole blocks. One where a block straddles
+                                        // two records fails here, and the stream starts over
+                                        // concatenated below.
+                                        nzr::audio::NzAudioPred aud;
+                                        nzr::audio::NzImageModel img;
+                                        ConfigureOptimumModels(method_p0, aud, img);
+                                        NzExeFilter exe;
+                                        OptimumOut ow(*emit);
+                                        const auto run = [&](auto& dec) {
+                                            std::uint64_t rec_base = 0;
+                                            for (const auto& c : chunks) {
+                                                const unsigned char* rec = bytes.Span(c.first, c.second);
+                                                if (rec == nullptr ||
+                                                    !DecodeOptimumBlockSequence(ByteView(rec, c.second), 0u, c.second,
+                                                                                out_size, dec, aud, img, exe, &ow)) {
+                                                    nzr::derr::OffsetPos(rec_base);
+                                                    return false;
+                                                }
+                                                rec_base += c.second;
+                                            }
+                                            return ow.size() == out_size;
+                                        };
+                                        bool fast;
+                                        if (method_p0 == 5u) { nzr::optimum::NzOptimumLzDecoder dec(wcap); fast = run(dec); }
+                                        else { nzr::optimum2::NzOptimum2LzDecoder dec(wcap); fast = run(dec); }
+                                        if (fast) return true;
+                                        if (NZ_ENV("NZ_TRACE_BIGALLOC"))
+                                            std::fprintf(stderr, "[big] co multi-file stream: per-record path failed, concatenating %zu records\n",
+                                                         chunks.size());
+                                        (*rewind)();
+                                        nzr::derr::Clear();
+                                    }
                                     const std::vector<unsigned char> in =
                                         ConcatParallelChunks(bytes, chunks);
                                     if (in.empty()) return false;
@@ -7927,7 +8036,7 @@ bool TryParseLegacyCnArchive(
                                     nzr::audio::NzImageModel img;
                                     ConfigureOptimumModels(method_p0, aud, img);
                                     NzExeFilter exe;
-                                    OptimumOut ow(dst);
+                                    OptimumOut ow = emit != nullptr ? OptimumOut(*emit) : OptimumOut(dst);
                                     const ByteView in_view(in.data(), in.size());
                                     if (method_p0 == 5u) {
                                         nzr::optimum::NzOptimumLzDecoder dec(wcap);
@@ -7949,8 +8058,28 @@ bool TryParseLegacyCnArchive(
                                 [&](const std::vector<std::pair<ArcPos, ArcPos>>& chunks,
                                     std::uint64_t out_size,
                                     const std::function<bool(const std::vector<unsigned char>&)>& accept,
-                                    std::vector<unsigned char>* dst) {
+                                    std::vector<unsigned char>* dst, const PmfEmit* emit, const PmfRewind*) {
                                     const bool one = (chunks.size() == 1u);
+                                    if (emit != nullptr) {
+                                        // Rolling, a whole member at a time: the in-flight
+                                        // member is dropped when the decode fails, which is
+                                        // the "completed members only" the buffered sink
+                                        // path below keeps. Several records are joined
+                                        // through a splice map rather than copied, as in
+                                        // the single-file path.
+                                        SpliceMap joined;
+                                        if (!one) for (const auto& c : chunks) joined.Add(c.first, c.second);
+                                        const ByteView pin = one ? bytes : bytes.Spliced(&joined);
+                                        const ArcPos pbeg = one ? chunks.front().first : 0u;   // FILE offset
+                                        const ArcPos plen_in = one ? chunks.front().second : joined.total;
+                                        const auto accept_all = [](const unsigned char*, std::size_t) { return true; };
+                                        std::vector<unsigned char> unused;
+                                        std::size_t mdone = 0;
+                                        return DecodeLzpfMember(pin, pbeg, plen_in, out_size, vb,
+                                                                method_p1, /*derived_cap_only=*/true,
+                                                                accept_all, &unused, nullptr, false, &mdone, /*lenient=*/true,
+                                                                one ? pbeg + plen_in : 0u, emit, /*stream_members=*/true);
+                                    }
                                     const std::vector<unsigned char> in = one ? std::vector<unsigned char>() : ConcatParallelChunks(bytes, chunks);
                                     if (!one && in.empty()) return false;
                                     const ByteView pin = one ? bytes : ByteView(in);

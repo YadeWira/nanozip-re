@@ -746,19 +746,30 @@ std::uint32_t TextChessEncode(const std::uint8_t* src, std::uint32_t n, std::uin
                     }
                 }
                 if (hit) { expect = 1u; break; }
-                if (cand == src) break;   // (iVar11 == 0 in the original: an unset slot)
+                // The original tests `iVar11 == 0` here and, after the loop,
+                // `iVar3 != 0` -- but it seeds all 128 slots with the INPUT
+                // pointer (local_21c[i] = param_1), so neither is ever true or
+                // false respectively: both ways are always compared (an unused
+                // slot against the start of the chunk, which the decoder mirrors
+                // by seeding its table with the output start) and a miss always
+                // sends the next two bytes raw. Reading those tests as "an unset
+                // slot" stopped after way 0 and, with way 1 unset, let the two
+                // bytes run through the loop: "expr[[n1" then cached the inner
+                // '[' as a tag the decoder never sees (it copies both bytes
+                // raw), the slots drifted, and the archive differed from the
+                // original's -- often one that does not decode at all, which the
+                // self-check refused (-cd/-cD/-co/-cO/-cc on bracketed text such
+                // as Mathematica notebooks; tests/encode/chess_tag_cache.sh).
                 ++code; cand = cand2;
                 if ((code & 1u) == 0u) break;
             }
             if (hit) continue;
-            if (cand2 != src) {
-                // both candidates missed: the next two bytes go raw
-                *d = *s1; d = at + 2;
-                if (rem == 1u) goto fin;
-                at[2] = s1[1]; d = at + 3;
-                if (rem - 2u == 0u) goto fin;
-                s = s1 + 2; rem -= 2u;
-            }
+            // both candidates missed: the next two bytes go raw
+            *d = *s1; d = at + 2;
+            if (rem == 1u) goto fin;
+            at[2] = s1[1]; d = at + 3;
+            if (rem - 2u == 0u) goto fin;
+            s = s1 + 2; rem -= 2u;
             continue;
         }
         if (c == 0x5du) { expect = 1u; }

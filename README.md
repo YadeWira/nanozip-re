@@ -210,9 +210,14 @@ tables: [Performance](https://github.com/YadeWira/nanozip-re/wiki/Performance). 
   Most of that was the parallel writer holding the whole archive until the end. Since v0.18.7-pre the
   workers write their records as they produce them, as the original does: on a 4.6 GB DVD image at the
   default thread count, `a` (the check included) takes 576 MiB to 1.21 GiB on a 64-bit build with
-  `-cf`/`-cF`/`-cd`/`-cD`/`-co`, against 4.5 to 8.0 GiB for v0.18.6-pre (2026-12-17). Archives of
-  several files in a parallel container are still decoded per stream in memory by `t`/`x` and by the
-  check: 3.1 GB for `t` of a `-cf` archive of 1.5 GB in six files (the original 0.6 GB).
+  `-cf`/`-cF`/`-cd`/`-cD`/`-co`, against 4.5 to 8.0 GiB for v0.18.6-pre (2026-12-17). Up to v0.18.7-pre
+  archives of several files in a parallel container were decoded per stream in memory by `t`/`x` and
+  by the check. Since v0.18.8-pre each worker hands its output to the files as it decodes it, as the
+  single-file paths do: `t` of six files at 8 threads, peak resident memory, v0.18.7 / v0.18.8 on a
+  64-bit build, v0.18.8 on a 32-bit one, the original's 32-bit build: `-cd` 1.35 GiB 1.71 GiB / 389 /
+  388 / 374 MiB (v0.18.7's 32-bit build: `Out of memory!`), `-co` 288 MiB 594 / 253 / 180 / 312 MiB. Still
+  open: `-cf`/`-cF` of several files, where the reader treats all of a stream's records as one member
+  and holds it whole -- 2.60 GiB on a 64-bit build for those 1.35 GiB, the original 548 MiB. A parallel `-cn` of several files still copies each stream whole.
 - **Console.** The banner's MHz field is a measured figure in the original, not the clock, and is not
   matched. On a mapped archive the footer's `IO-in` figure is the mapping call (0.00 s, an enormous
   rate) where the original times a read.
