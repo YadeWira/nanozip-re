@@ -20,11 +20,15 @@
 // on the 32-bit Windows binary while the 64-bit one and the 32-bit LINUX one
 // (posix_memalign) decoded them fine. Over-allocate and stash the base pointer
 // just below the aligned block so free() still works on what we hand back.
+//
+// A failure throws std::bad_alloc (main() reports "Out of memory!"): none of the
+// callers checked for a null pointer, so under a 1 GB address-space limit `a -cc`
+// wrote through one and died with a segmentation fault, leaving a 44 KB archive.
 static void* nz_aligned_malloc(size_t size, size_t align) {
 #if defined(_WIN32)
     if (align < sizeof(void*)) align = sizeof(void*);
     void* base = malloc(size + align + sizeof(void*));
-    if (base == nullptr) return nullptr;
+    if (base == nullptr) throw std::bad_alloc();
     unsigned char* p = static_cast<unsigned char*>(base) + sizeof(void*);
     const size_t rem = reinterpret_cast<size_t>(p) % align;
     if (rem != 0u) p += align - rem;
@@ -32,7 +36,7 @@ static void* nz_aligned_malloc(size_t size, size_t align) {
     return p;
 #else
     void* p = nullptr;
-    if (posix_memalign(&p, align, size) != 0) return nullptr;
+    if (posix_memalign(&p, align, size) != 0) throw std::bad_alloc();
     return p;
 #endif
 }

@@ -1069,7 +1069,7 @@ bool NzOptimumLzDecoder::RunBlock(IO& io, const OptimumDecision* dec, std::size_
 
     chunk_done:
         if (failed) {
-            if (O1_DBG_ENV("NZOPT_DEBUG_DUMP")) {
+            if (O1_DBG_ENV("NZOPT_DEBUG_DUMP") && out != nullptr) {
                 std::uint32_t n = local_54 - chunk_start;
                 std::memcpy(out + local_74, base + chunk_start, n);
                 fprintf(stderr, "partial bytes written this call: %u\n", local_74 + n);
@@ -1077,7 +1077,10 @@ bool NzOptimumLzDecoder::RunBlock(IO& io, const OptimumDecision* dec, std::size_
             return false;
         }
         std::memcpy(base + local_50, &saved4, 4);
-        std::memcpy(out + local_74, base + chunk_start, chunk_size);
+        // `out` is null when encoding: the coded block is the input, and a copy
+        // of it nobody reads was a block of memory (FUN_080737e0 writes it into
+        // the pool's own buffer, which the encoder does not keep either).
+        if (out != nullptr) std::memcpy(out + local_74, base + chunk_start, chunk_size);
         local_74 += chunk_size;
         // Advance the ring's persistent write cursor so the NEXT chunk's
         // EnsureHeadroom() call and chunk_start computation continue from
@@ -1172,10 +1175,10 @@ bool NzOptimumLzDecoder::EncodeBlock(const OptimumDecision* dec, std::size_t nde
     const std::size_t payload0 = payload.size();
     EncodeIO io;
     io.out = &payload;
-    std::vector<std::uint8_t> tmp(static_cast<std::size_t>(out_size) + 16u);
+    payload.reserve(payload0 + out_size + (out_size >> 3) + 64u);
     const bool saved_record = record_;
     record_ = false;
-    const bool ok = RunBlock(io, dec, ndec, tmp.data(), out_size);
+    const bool ok = RunBlock(io, dec, ndec, static_cast<std::uint8_t*>(nullptr), out_size);
     record_ = saved_record;
     if (!ok) { payload.resize(payload0); return false; }
     io.Finish();
@@ -1190,7 +1193,9 @@ bool NzOptimumLzDecoder::EncodeBlockParsed(const std::uint8_t* data, std::uint32
     const std::size_t payload0 = payload.size();
     EncodeIO io;
     io.out = &payload;
-    std::vector<std::uint8_t> tmp(static_cast<std::size_t>(size) + 16u);
+    // the coded block is not larger than the block in any block that is kept
+    // (a larger one is stored); reserving it spares the doubling's copies
+    payload.reserve(payload0 + size + (size >> 3) + 64u);
     std::vector<OptimumDecision> pending;
     std::size_t pi = 0;
     std::uint32_t produced = 0;
@@ -1214,7 +1219,7 @@ bool NzOptimumLzDecoder::EncodeBlockParsed(const std::uint8_t* data, std::uint32
         if (out_decisions != nullptr) out_decisions->push_back(d);
         return true;
     };
-    const bool ok = RunBlock(io, nullptr, 0u, tmp.data(), size);
+    const bool ok = RunBlock(io, nullptr, 0u, static_cast<std::uint8_t*>(nullptr), size);
     feed_ = nullptr;
     chunk_begin_ = nullptr;
     // The encode entry (vtable +0x24, FUN_080737e0) clears codec+0x3f738 after the

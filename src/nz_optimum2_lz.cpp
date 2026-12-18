@@ -568,11 +568,11 @@ bool NzOptimum2LzDecoder::EncodeBlock(const Optimum2Decision* dec, std::size_t n
     std::vector<std::uint16_t> q;   // the whole queue, only for NZO2_QDUMP
     if (NZ_ENV("NZO2_QDUMP")) io.keep = &q;
     // the encode writes the block's bytes into the ring exactly as a decode does;
-    // `tmp` receives the copy-out the decode would have made
-    std::vector<std::uint8_t> tmp(static_cast<std::size_t>(out_size) + 16u);
+    // the copy-out the decode would make is skipped (null)
+    payload.reserve(payload0 + out_size + (out_size >> 3) + 64u);
     const bool saved_record = record_;
     record_ = false;
-    const bool ok = RunBlock(io, dec, ndec, tmp.data(), out_size);
+    const bool ok = RunBlock(io, dec, ndec, static_cast<std::uint8_t*>(nullptr), out_size);
     record_ = saved_record;
     if (!ok) { payload.resize(payload0); return false; }
     io.Finish();
@@ -597,7 +597,7 @@ bool NzOptimum2LzDecoder::EncodeBlockParsed(const std::uint8_t* data, std::uint3
     io.out = &payload;
     std::vector<std::uint16_t> q;   // the whole queue, only for NZO2_QDUMP
     if (NZ_ENV("NZO2_QDUMP")) io.keep = &q;
-    std::vector<std::uint8_t> tmp(static_cast<std::size_t>(size) + 16u);
+    payload.reserve(payload0 + size + (size >> 3) + 64u);
     std::vector<Optimum2Decision> pending;
     std::size_t pi = 0;
     std::uint32_t produced = 0;
@@ -620,7 +620,7 @@ bool NzOptimum2LzDecoder::EncodeBlockParsed(const std::uint8_t* data, std::uint3
         if (out_decisions != nullptr) out_decisions->push_back(d);
         return true;
     };
-    const bool ok = RunBlock(io, nullptr, 0u, tmp.data(), size);
+    const bool ok = RunBlock(io, nullptr, 0u, static_cast<std::uint8_t*>(nullptr), size);
     feed_ = nullptr;
     chunk_begin_ = nullptr;
     // The encode entry (vtable +0x24, FUN_08088100) clears codec+0x1082c48 after the
@@ -1541,7 +1541,9 @@ bool NzOptimum2LzDecoder::RunBlock(IO& io, const Optimum2Decision* dec, std::siz
     chunk_done:
         if (failed) return false;
         std::memcpy(base + local_50, &saved4, 4);
-        std::memcpy(out + local_74, base + chunk_start, chunk_size);
+        // `out` is null when encoding: the coded block is the input, and the
+        // copy-out nobody reads was a block of memory
+        if (out != nullptr) std::memcpy(out + local_74, base + chunk_start, chunk_size);
         local_74 += chunk_size;
         ring_.cursor = local_50;
     }

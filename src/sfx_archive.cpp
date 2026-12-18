@@ -2,6 +2,7 @@
 #include "nz_env.h"
 #include "nz_trace.h"
 #include "nz_decode_error.h"
+#include "nz_threads.h"
 #if !defined(_WIN32)
 #include <sys/stat.h>
 #endif
@@ -1597,6 +1598,7 @@ public:
         v.n_ = (map != nullptr) ? map->total : 0u;
         return v;
     }
+    const SpliceMap* splice_map() const { return smap_; }
     // Which backing this view reads through -- a flat pointer, a window, or a
     // splice. Diagnostics only.
     const char* DebugKind() const {
@@ -1832,11 +1834,24 @@ private:
         void* m = ::MapViewOfFile(mapping_, FILE_MAP_READ,
                                   static_cast<DWORD>(base >> 32), static_cast<DWORD>(base & 0xffffffffu),
                                   static_cast<SIZE_T>(span));
-        if (m == nullptr) return nullptr;
+        // A range inside the file that cannot be mapped is a lack of address
+        // space, not the end of the archive: returned as nullptr it read as a
+        // stream cut short, and `t` of an intact -cD archive under a 460 MB
+        // address-space limit reported "Archive corrupted" (code 1025 and its
+        // neighbours, varying with the threads) where it is out of memory.
+        if (m == nullptr) {
+            const DWORD e = ::GetLastError();
+            if (e == ERROR_NOT_ENOUGH_MEMORY || e == ERROR_OUTOFMEMORY || e == ERROR_COMMITMENT_LIMIT)
+                throw std::bad_alloc();
+            return nullptr;
+        }
 #else
         void* m = ::mmap(nullptr, static_cast<std::size_t>(span), PROT_READ, MAP_PRIVATE, fd_,
                          static_cast<off_t>(base));
-        if (m == MAP_FAILED) return nullptr;
+        if (m == MAP_FAILED) {
+            if (errno == ENOMEM) throw std::bad_alloc();   // see the Windows branch
+            return nullptr;
+        }
 #endif
         w.p = static_cast<unsigned char*>(m); w.base = base; w.len = span; w.used = ++c.tick;
         return w.p + static_cast<std::size_t>(off - base);
@@ -4130,12 +4145,12 @@ bool ParallelForEach(std::size_t n, const std::function<bool(std::size_t)>& fn) 
             }
         }
     };
-    std::vector<std::thread> pool;
-    pool.reserve(threads - 1u);
+    nzr::ThreadGroup pool;
     // a worker's archive windows go with it (see WindowedFile::ReleaseThreadWindows)
-    for (std::size_t k = 1; k < threads; ++k) pool.emplace_back([&worker] { worker(); WindowedFile::ReleaseThreadWindows(); });
+    for (std::size_t k = 1; k < threads; ++k)
+        if (!pool.Spawn([&worker] { worker(); WindowedFile::ReleaseThreadWindows(); })) break;
     worker();
-    for (auto& th : pool) th.join();
+    pool.Join();
     if (oom) throw std::bad_alloc();
     publish_failure();
     return ok;
@@ -4237,7 +4252,10 @@ bool AssembleParallelMultiFile(
             // and are shifted). A block the engine declines without a status
             // records its place too (nzr::derr::SetPos), which is what makes
             // pmf_o 0.30 plain: its failing block is the first of six records.
-            if (st.chunks.size() > 1u) {
+            // Not lzpf: its worker's failure is printed shifted whatever lies ahead
+            // (measured on a four-file -cf/-cF -p4 archive, 1 MiB records: 1025,
+            // 769, 771, 1027, 1283 for failures in records 0 to 2 of six).
+            if (st.chunks.size() > 1u && family != psink::Family::kLzpf) {
                 std::uint64_t off = 0;
                 for (std::size_t q = 0; q + 1u < st.chunks.size(); ++q) off += st.chunks[q].second;
                 psink::SetLastRecordStart(idx, off);
@@ -5207,7 +5225,11 @@ bool DecodeLzpfMember(
     // flip 88 % into record 4 of a 1 MB-record chain, not the ~0.9 MB of blocks
     // before the flip). The buffer grows to the largest member instead of
     // rolling, which is at most 1 MB for any archive the original writes.
-    bool stream_members = false) {
+    bool stream_members = false,
+    // With `stream_members` over a parallel worker's spliced records (no member
+    // tags between them): each record is a unit of output of its own. See
+    // rec_map below.
+    bool worker_records = false) {
     const ArcPos in_end = (input_end != 0u && input_end <= bytes.size()) ? input_end : bytes.size();
     // A corrupt header can declare any output size, and the buffer below IS that
     // size, so an implausible one reached the allocator: ASan aborted with
@@ -5317,6 +5339,16 @@ bool DecodeLzpfMember(
         const std::size_t window_capacity = cap_candidates[cap_idx];
         pscope.Restart();
         std::uint64_t member_done = 0;   // 64-bit: a 32-bit build reads members past 4 GiB
+        // A parallel worker's records, joined by a splice map, are one member to
+        // this loop, but each starts a block (on 1 MiB of output, measured over
+        // all 1384 records of a 1.4 GB six-file -cf archive) and is the unit the
+        // output goes out in, as a data record of a single container is: hand the
+        // finished records over at each record start instead of holding the
+        // stream (2.6 GiB for that archive at -t8; the original 548 MiB).
+        const SpliceMap* const rec_map = (worker_records && stream_members && stream_out != nullptr) ? bytes.splice_map() : nullptr;
+        std::size_t rec_next = 1;
+        static constexpr std::uint64_t kLzpfRecordOut = 0x100000u;
+        std::uint64_t rec_out_start = 0;
         ArcPos stream_data_end = first_block_pos + first_stream_len;
         std::vector<std::uint8_t> window_alloc(
             window_left_pad + window_capacity + window_tail_slack, 0);
@@ -5430,6 +5462,26 @@ bool DecodeLzpfMember(
                     nzr::derr::SetAt(2u, input_pos); decode_ok = false; break;
                 }
                 stream_data_end = input_pos + static_cast<std::size_t>(next_bytes);
+            }
+            if (rec_map != nullptr) {
+                // A record holds at most 1 MiB of output (less where a file ends
+                // inside the stream), and the original decodes it within its own
+                // bytes: a corrupt record that yields more, or a block that runs past
+                // the next record's start, fails there (measured: a flip 30 % into the
+                // first of six -cF records gave the original's 769, status 3, and an
+                // empty file, where decoding on wrote 5 MiB + 1 byte).
+                if (total_written - rec_out_start > kLzpfRecordOut ||
+                    (rec_next < rec_map->start.size() && rec_map->start[rec_next] < input_pos)) {
+                    nzr::derr::SetAt(3u, input_pos); decode_ok = false; break;
+                }
+                if (rec_next < rec_map->start.size() && rec_map->start[rec_next] == input_pos) {
+                    ++rec_next;
+                    rec_out_start = total_written;
+                    if (total_written > decoded_base) {
+                        (*stream_out)(decoded_store.data(), static_cast<std::size_t>(total_written - decoded_base));
+                        decoded_base = total_written;
+                    }
+                }
             }
             std::uint32_t uvar9 = 0;
             if (!decode_lzpf_header(input_pos, uvar9)) { nzr::derr::SetAt(2u, input_pos); decode_ok = false; break; }
@@ -8078,7 +8130,8 @@ bool TryParseLegacyCnArchive(
                                         return DecodeLzpfMember(pin, pbeg, plen_in, out_size, vb,
                                                                 method_p1, /*derived_cap_only=*/true,
                                                                 accept_all, &unused, nullptr, false, &mdone, /*lenient=*/true,
-                                                                one ? pbeg + plen_in : 0u, emit, /*stream_members=*/true);
+                                                                one ? pbeg + plen_in : 0u, emit, /*stream_members=*/true,
+                                                                /*worker_records=*/true);
                                     }
                                     const std::vector<unsigned char> in = one ? std::vector<unsigned char>() : ConcatParallelChunks(bytes, chunks);
                                     if (!one && in.empty()) return false;
@@ -13954,16 +14007,32 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
     // segment succeeded: any decline past the first block would otherwise
     // leave a truncated stream in the archive, which reads as corruption
     // rather than as the refusal it is.
-    std::vector<unsigned char> emitted;
+    // They go straight into `out`, cut back to where this call started on every
+    // early return: a separate buffer held a third copy of each coded block.
+    struct Rollback {
+        std::vector<unsigned char>& o;
+        std::size_t base;
+        bool keep = false;
+        ~Rollback() { if (!keep) o.resize(base); }
+    } rollback{out, out.size()};
     const auto put32 = [&](std::uint32_t v) {
         for (int i = 0; i < 4; ++i) seg.push_back(static_cast<unsigned char>((v >> (8 * i)) & 0xffu));
+    };
+    // A coded block's bytes into `seg` without the doubling growth that left a
+    // second, larger copy of it alive while the first was copied over.
+    const auto put_bytes = [&](const std::vector<std::uint8_t>& v) {
+        if (seg.capacity() < seg.size() + v.size() + 64u) seg.reserve(seg.size() + v.size() + 64u);
+        seg.insert(seg.end(), v.begin(), v.end());
     };
     const auto flush_block = [&]() {
         std::vector<unsigned char> hdr;
         WriteLegacyRecordHeader(&hdr, 0u, stream, seg.size());
-        emitted.insert(emitted.end(), hdr.begin(), hdr.end());
-        emitted.insert(emitted.end(), seg.begin(), seg.end());
-        seg.clear();
+        out.reserve(out.size() + hdr.size() + seg.size());
+        out.insert(out.end(), hdr.begin(), hdr.end());
+        out.insert(out.end(), seg.begin(), seg.end());
+        // a block-sized capacity kept between blocks is a block's memory for nothing
+        if (seg.capacity() > (1u << 20)) std::vector<unsigned char>().swap(seg);
+        else seg.clear();
     };
     // The dece filter's run state: the recent-target caches and the base
     // persist across a RUN of consecutive filtered blocks and reset as soon as
@@ -14332,7 +14401,7 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
                 }
             }
             put32(static_cast<std::uint32_t>(payload.size()));
-            seg.insert(seg.end(), payload.begin(), payload.end());
+            put_bytes(payload);
             seg.push_back(1u);                       // decr_param: LZ
             seg.push_back(1u);                       // param6: a compressed layer
             put32(m);                                // size18: the LZ output, i.e. the transformed block
@@ -14347,6 +14416,7 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
             if (p2_on) seg.push_back(static_cast<unsigned char>(StageCheck255(pre_p2, pre_p2_len)));
             seg.push_back(static_cast<unsigned char>(StageCheck255(lz_in, m)));
             seg.push_back(static_cast<unsigned char>(StageCheck255(payload.data(), payload.size())));
+            std::vector<std::uint8_t>().swap(payload);   // in seg now
         } else {
             // A BWT block: the transformed bytes through the forward BWT and the
             // bucket coder.
@@ -14573,7 +14643,7 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
                 }
             }
             put32(psz);
-            seg.insert(seg.end(), payload.begin(), payload.end());
+            put_bytes(payload);
             seg.push_back(0u);                       // decr_param: BWT
             seg.push_back(1u);                       // param6: a compressed layer
             put32(m);                                // size18: the BWT's size, i.e. the transformed block
@@ -14630,7 +14700,7 @@ static bool OptimumEncodeSegment(Engine& co, Engine* verifier, NzExeFilterEnc& e
         }
         flush_block();
     }
-    out.insert(out.end(), emitted.begin(), emitted.end());
+    rollback.keep = true;
     return true;
 }
 
@@ -14911,7 +14981,16 @@ public:
 
     LiveStreamCheck(unsigned p0, std::uint64_t stream_total) : p0_(p0), total_(stream_total) {
         crc_out_ = nzr::selfcheck::Crc64();
-        th_ = std::thread([this] { Run(); });
+        std::vector<std::thread> one;
+        if (nzr::TrySpawn(one, [this] { Run(); })) {
+            th_ = std::move(one.front());
+        } else {
+            // No thread to follow the stream with: the archive is checked after
+            // the fact instead, as when the follower runs out of memory.
+            res_.state = kSkipped;
+            res_.reason = "not enough memory to follow the stream";
+            stop_ = true;
+        }
     }
     ~LiveStreamCheck() { (void)Wait(); }
     LiveStreamCheck(const LiveStreamCheck&) = delete;
@@ -14997,7 +15076,20 @@ private:
         return true;
     }
 
+    // The models below allocate before RunChecked's own handler is reached: under
+    // a 200 MB address-space limit NzAudioPred's tables threw from here and the
+    // thread ended the program (std::terminate) instead of leaving the check to
+    // after the fact.
     void Run() {
+        try {
+            RunChecked();
+        } catch (const std::bad_alloc&) {
+            Stop(kSkipped, "not enough memory to follow the stream");
+        } catch (const std::length_error&) {
+            Stop(kSkipped, "not enough memory to follow the stream");
+        }
+    }
+    void RunChecked() {
         NzCmDecoder* cm = nullptr;
         struct CmFree { NzCmDecoder*& c; ~CmFree() { if (c) NzCmDestroy(c); } } cm_free{cm};
         nzr::audio::NzAudioPred aud;
@@ -15220,6 +15312,7 @@ struct EncodeCodec {
     // state, like the verifier above -- the block boundaries depend on what the
     // whole stream has fed it, not on where the reader's pieces fall.
     nzr::opt_enc::CoBlockFeeder feeder;
+    bool feeder_stale = false;
     // The audio block writer (decr_param 2) and the span state the reference's
     // driver keeps in its probe: how much of the stream has gone by and where
     // the recognised header says the audio ends. A span in progress is what
@@ -15233,7 +15326,22 @@ struct EncodeCodec {
     void ReleaseEngines() {
         lz.reset(); cd.reset(); co.reset(); co_v.reset(); cO.reset(); cO_v.reset();
         if (cc != nullptr) { NzCmDestroy(cc); cc = nullptr; }
-        feeder = nzr::opt_enc::CoBlockFeeder{};
+        // A fresh feeder allocates (the segmenter's 1 MiB of tables), and this
+        // runs after the stream, outside any handler: under a 200 MB address-space
+        // limit that bad_alloc ended `a -cf/-cd/-cD` in std::terminate. Free what
+        // the feeder holds instead -- no allocation -- and build the fresh one
+        // when it is next used, where a failure is the stream's to report.
+        std::vector<std::uint8_t>().swap(feeder.ring);
+        std::vector<std::uint8_t>().swap(feeder.pending);
+        std::vector<std::uint8_t>().swap(feeder.dst);
+        std::vector<std::uint32_t>().swap(feeder.seg.counts);
+        std::vector<std::uint32_t>().swap(feeder.seg.snapshot);
+        feeder.shadow = nzr::opt_enc::PoolShadow{};
+        feeder_stale = true;
+    }
+    // ReleaseEngines emptied `feeder`; a codec that codes again starts afresh.
+    void RenewFeeder() {
+        if (feeder_stale) { feeder = nzr::opt_enc::CoBlockFeeder{}; feeder_stale = false; }
     }
     const char* Label() const {
         return p0 == 0u ? "none" : p0 == 1u ? "nz_lzpf" : p0 == 2u ? "nz_lzpf_large"
@@ -15644,6 +15752,7 @@ bool LegacyWriteStoreStream(std::vector<unsigned char>& out, unsigned stream, co
     };
     const auto run_optimum = [&](std::vector<unsigned char>& payload, const unsigned char* d,
                                  std::uint32_t n, bool final) -> bool {
+        codec.RenewFeeder();
         if (codec.p0 == 5u)
             return OptimumEncodeSegment(*codec.co, codec.co_v.get(), codec.exe_enc, codec.feeder,
                                         codec.co_block, d, n, stream, payload, final,
@@ -15656,6 +15765,7 @@ bool LegacyWriteStoreStream(std::vector<unsigned char>& out, unsigned stream, co
                CmEncodeSegment(codec.cc, codec.exe_enc, codec.feeder, codec.co_block, d, n,
                                stream, payload, final, &codec.audio);
     };
+    codec.RenewFeeder();
     while (written < total || (total == 0u && written == 0u)) {
         block.clear();
         const std::size_t met_start = cur_met;   // the reader's first entry of this piece
@@ -16229,7 +16339,10 @@ static bool RunWorkersConcurrently(unsigned workers, unsigned pool, const RangeO
     {
         // every thread is joined on every way out, a throw included
         struct Joiner { std::vector<std::thread>& t; ~Joiner() { for (std::thread& x : t) if (x.joinable()) x.join(); } } joiner{threads};
-        for (unsigned t = 0; t < pool; ++t) threads.emplace_back(work);
+        for (unsigned t = 0; t < pool; ++t) if (!nzr::TrySpawn(threads, work)) break;
+        // Not one thread to be had: do the work here (the jobs are taken in
+        // order, so the loop below finds each finished).
+        if (threads.empty()) work();
         for (std::size_t i = 0; i < order.size(); ++i) {
             Job& j = jobs[order[i]];
             { std::unique_lock<std::mutex> lk(done_mu); done_cv.wait(lk, [&j] { return j.finished; }); }

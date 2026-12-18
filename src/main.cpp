@@ -1,6 +1,7 @@
 #include "nz_sfx/sfx_archive.hpp"
 #include "nz_sfx/sfx_cli.hpp"
 #include "nz_cm.h"
+#include "nz_threads.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -11,6 +12,7 @@ int main(int argc, char** argv) {
     using nz::recon::CliOptions;
     using nz::recon::Command;
 
+    nzr::ConfigureProcessMemory();
     NzCmInitAll();
 
     nz::recon::PrintBanner(std::cerr);

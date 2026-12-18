@@ -20,6 +20,7 @@ set(RECON_SOURCES
     src/main.cpp
     src/sfx_cli.cpp
     src/nz_xp_compat.cpp
+    src/nz_threads.cpp
     src/sfx_archive.cpp
     src/linux32_cm_map.cpp
     src/lzpf_arith.cpp

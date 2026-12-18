@@ -1,5 +1,7 @@
 // nz_bwt.cpp — NanoZip decr_param == 0 ("BWT") block decoding, ported from the
 // community reference decoder (nzdec_v0 NZ.cpp). Faithful reimplementation.
+#include "nz_threads.h"
+#include "nz_calloc_vec.h"
 #include "nz_env.h"
 #include "nz_trace.h"
 #include "nz_bwt.h"
@@ -723,14 +725,14 @@ bool BwtUntransformChains(uint8_t* data, uint32_t n, uint32_t bwt_pos,
     if (nthreads <= 1u) {
         walk(0u, nchains);
     } else {
-        std::vector<std::thread> pool_threads;
+        nzr::ThreadGroup pool_threads;
         const uint32_t per = (nchains + nthreads - 1u) / nthreads;
         for (unsigned t = 0; t < nthreads; ++t) {
             const uint32_t first = t * per, last = std::min(nchains, first + per);
             if (first >= last) break;
-            pool_threads.emplace_back(walk, first, last);
+            if (!pool_threads.Spawn([&walk, first, last] { walk(first, last); })) walk(first, last);
         }
-        for (auto& th : pool_threads) th.join();
+        pool_threads.Join();
     }
     if (!walk_ok) {
         BWT_FAIL("chain walk did not terminate: corrupt permutation\n");
@@ -1115,10 +1117,10 @@ static bool FastRotationSort(const uint8_t* in, uint32_t n, uint32_t* SA, unsign
     if (threads <= 1u) {
         work();
     } else {
-        std::vector<std::thread> th;
-        for (unsigned t = 1; t < threads; ++t) th.emplace_back(work);
+        nzr::ThreadGroup th;
+        for (unsigned t = 1; t < threads; ++t) if (!th.Spawn(work)) break;
         work();
-        for (auto& t : th) t.join();
+        th.Join();
     }
     if (NZ_ENV("NZOPT_TRACE_BWTFAST")) {
         uint32_t mx = 0;
@@ -1908,11 +1910,14 @@ void BwtEncodeBucket(const uint8_t* data, uint32_t cnt, uint32_t alloc, std::vec
     // the rank coder: bits area past the work array, arith output at body + size
     const uint32_t hdr = (((size + 0x400u) + 3u) & ~3u) + size * 4u;
     bool ranked = false;
-    std::vector<uint8_t> bitsbuf, arith;
+    // Both sized to what the pool leaves them -- the bit area to the rest of
+    // the pool, several times the block (321 MB of a 100 MB -co block) -- and
+    // written only in part: calloc'd, so only what is written becomes memory.
+    nz::CallocVec bitsbuf, arith;
     uint32_t asz = 0, bsz = 0;
     if (room > hdr) {
-        bitsbuf.assign(room - hdr + 8u, 0);
-        arith.assign(size + 8u, 0);
+        nz::CallocVec(room - hdr + 8u).swap(bitsbuf);
+        nz::CallocVec(size + 8u).swap(arith);
         BwtBitWriter bits; bits.base = bits.cur = bitsbuf.data(); bits.end = bitsbuf.data() + (room - hdr);
         BwtBucketEncoder be;
         asz = be.Encode(body, size, arith.data(), size, bits);
@@ -2070,10 +2075,10 @@ uint32_t NzBwtEncodeInput(const uint8_t* bwt, uint32_t n, uint32_t cap, std::vec
         if (workers <= 1u) {
             work();
         } else {
-            std::vector<std::thread> th;
-            for (unsigned w = 1; w < workers; ++w) th.emplace_back(work);
+            nzr::ThreadGroup th;
+            for (unsigned w = 1; w < workers; ++w) if (!th.Spawn(work)) break;
             work();
-            for (auto& t : th) t.join();
+            th.Join();
         }
     }
     for (const uint32_t c : todo) {
@@ -2243,9 +2248,10 @@ bool NzBwtDecodeInput(const uint8_t* payload, uint32_t payload_size,
                 if (!decode_bucket(order[k])) ok = false;
             }
         };
-        std::vector<std::thread> threads;
-        for (unsigned t = 0; t < nthreads && t < order.size(); ++t) threads.emplace_back(worker);
-        for (auto& th : threads) th.join();
+        nzr::ThreadGroup threads;
+        for (unsigned t = 0; t < nthreads && t < order.size(); ++t) if (!threads.Spawn(worker)) break;
+        if (threads.empty()) worker();
+        threads.Join();
         if (!ok) return false;
     }
 
