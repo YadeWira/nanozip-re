@@ -20,6 +20,9 @@ import hashlib, os, random, re, shutil, subprocess, sys
 
 ORIG = os.environ.get("NZ_ORIG", "/home/forum/git/nanozip/work/linux32/nz")
 RECON = os.environ.get("NZ_RECON")
+# The record map comes from NZ_TRACE_PARSTREAM; v0.18.9-pre's 32-bit builds print its
+# offsets as 0 (a format bug in the trace only), so NZ_LIST can name another nz-re for it.
+LISTER = os.environ.get("NZ_LIST") or RECON
 if not RECON or len(sys.argv) != 2:
     sys.exit("usage: NZ_ORIG=.. NZ_RECON=.. lzpf_record_flush.py <workdir>")
 W = os.path.abspath(sys.argv[1])
@@ -45,7 +48,7 @@ def run(cmd, **kw):
 
 def records(archive):
     env = dict(os.environ, NZ_TRACE_PARSTREAM="1")
-    err = run([RECON, "l", archive], env=env).stderr.decode(errors="replace")
+    err = run([LISTER, "l", archive], env=env).stderr.decode(errors="replace")
     seen, out = set(), []
     for m in re.finditer(r"\[PAR\] rec sid=(\d+) ct=0 csz=(\d+) at (\d+)", err):
         key = (int(m.group(1)), int(m.group(3)))

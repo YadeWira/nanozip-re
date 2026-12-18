@@ -207,20 +207,6 @@ tables: [Performance](https://github.com/YadeWira/nanozip-re/wiki/Performance). 
   (650-870 MiB). On 2.7-8.5 GB disc images at the default thread count, `-cf`/`-cF`/`-cd`/`-cD`/`-co` took
   2.9-15 GB (`-cO` about 2.4 GB, `-cn`/`-cc` about 1.1 GB) against at most 1.06 GiB for the original
   (v0.18.3-pre and a pre-release v0.18.4 build).
-  Since v0.18.9-pre `-co`/`-cO` no longer zero the BWT bucket coder's bit area (sized to the rest of
-  the pool, about three times the block) by hand, nor keep copies of each block the encoder never
-  reads: `a -co` of a 100 MB XML file, 64-bit build, v0.18.8 / v0.18.9 / the original's 32-bit build,
-  1.02 GiB / 765 MiB / 451 MiB at 8 threads and 1.07 GiB / 788 MiB / 507 MiB at one (byte-identical
-  archives). What is left is mostly buffers the original keeps inside its one pool and this port keeps
-  beside the pool's image, and, above one thread, the check that follows each stream as it is written.
-- **Address-space limits** (`ulimit -v`). Up to v0.18.8-pre a limit too tight for a method could end
-  the program with `terminate called ...` (a thread that could not start, an allocation failing in a
-  worker) or a crash, and `t` could report a sound archive as `Archive corrupted` when the archive's
-  mapping failed for lack of address space. Since v0.18.9-pre every method stops with `Out of memory!`
-  (exit status 255) and leaves no archive -- the original stops with the same message but leaves a
-  23-byte stub -- and the encoder starts fewer threads when it cannot start all of them. glibc's per-thread heaps are capped at four and threads get 2 MiB stacks, so the
-  same work fits in much less address space (`a -co` of 400 MB: 4.6 GB -> 1.3 GB reserved; the original
-  0.56 GB).
   Most of that was the parallel writer holding the whole archive until the end. Since v0.18.7-pre the
   workers write their records as they produce them, as the original does: on a 4.6 GB DVD image at the
   default thread count, `a` (the check included) takes 576 MiB to 1.21 GiB on a 64-bit build with
@@ -231,9 +217,24 @@ tables: [Performance](https://github.com/YadeWira/nanozip-re/wiki/Performance). 
   64-bit build, v0.18.8 on a 32-bit one, the original's 32-bit build: `-cd` 1.35 GiB 1.71 GiB / 389 /
   388 / 374 MiB (v0.18.7's 32-bit build: `Out of memory!`), `-co` 288 MiB 594 / 253 / 180 / 312 MiB. Since
   v0.18.9-pre `-cf`/`-cF` too: a worker hands its output over one data record (1 MiB) at a time, as
-  the original's does, where it held its whole stream (64-bit, `-cf` 2.60 GiB -> 547 MiB, `-cF` 2.0
-  GiB -> 547 MiB; the original 548 / 532 MiB). A parallel `-cn` of several files still copies each
+  the original's does, where it held its whole stream (64-bit, `-cf` 2.57 GiB -> 545 MiB, `-cF` 2.25
+  GiB -> 546 MiB; the original 550 / 533 MiB). A parallel `-cn` of several files still copies each
   stream whole.
+  Since v0.18.9-pre `-co`/`-cO` no longer zero the BWT bucket coder's bit area (sized to the rest of
+  the pool, about three times the block) by hand, nor keep copies of each block the encoder never
+  reads: `a -co` of a 100 MB XML file, 64-bit build, v0.18.8 / v0.18.9 / the original's 32-bit build,
+  1022 MiB / 775 MiB / 445 MiB at 8 threads and 1.07 GiB / 789 MiB / 508 MiB at one (archives of the
+  same size; at one thread byte-identical). What is left is mostly buffers the original keeps inside its one pool and this port keeps
+  beside the pool's image, and, above one thread, the check that follows each stream as it is written.
+- **Address-space limits** (`ulimit -v`). Up to v0.18.8-pre a limit too tight for a method could end
+  the program with `terminate called ...` (a thread that could not start, an allocation failing in a
+  worker) or a crash, and `t` could report a sound archive as `Archive corrupted` when the archive's
+  mapping failed for lack of address space. Since v0.18.9-pre every method stops with `Out of memory!`
+  (exit status 255) and leaves no archive -- the original stops with the same message but leaves a few
+  bytes of stub -- and thread pools run with fewer threads when they cannot start all of them. On Linux (glibc) the per-thread heaps are capped at four and threads get 2 MiB
+  stacks, so the same work fits in much less address space (`a -co` of 400 MB, 64-bit: 4.46 GiB -> 1.18
+  GiB reserved; the original 556 MiB). The encoders of `-co`, `-cO` and `-cc` still need more than the
+  original's under such a limit (`a -co` of 100 MB: 1 GB against 600 MB).
 - **Console.** The banner's MHz field is a measured figure in the original, not the clock, and is not
   matched. On a mapped archive the footer's `IO-in` figure is the mapping call (0.00 s, an enormous
   rate) where the original times a read.
