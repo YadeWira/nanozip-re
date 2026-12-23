@@ -43,7 +43,7 @@ PY
 
 pass=0; fail=0
 for s in 1 2 3 4 5 6; do
-  for m in cd cD co cO cc; do
+  for m in cd cD cdp cdP cDp cDP co cO cc; do
     d=$W/w_${s}_$m; mkdir -p "$d/o" "$d/r" "$d/x"
     cp -p "s$s.txt" "$d/o/s.txt"; cp -p "s$s.txt" "$d/r/s.txt"   # one mtime: it is in the archive
     (cd "$d/o" && "$ORIG" a -$m -t1 -y ../g.nz s.txt </dev/null >/dev/null 2>&1)

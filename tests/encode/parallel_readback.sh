@@ -59,7 +59,7 @@ pass() { ok=$((ok+1)); }
 fail() { bad=$((bad+1)); fails="$fails
   $1"; }
 
-for c in cn cf cF cd cD co cO cc; do
+for c in cn cf cF cd cD cdp cdP cDp cDP co cO cc; do
   rm -f r.nz o.nz
   nr=$(run "$OURS" a -$c -t4 r.nz in.bin | grep -a -c '^Compressor #')
   no=$(run "$ORIG" a -$c -t4 o.nz in.bin | grep -a -c '^Compressor #')

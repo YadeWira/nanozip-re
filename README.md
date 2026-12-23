@@ -2,7 +2,7 @@
 
 A native C++17 reimplementation of the **NanoZip 0.09 alpha** archiver `nz`, decoder and encoder, with
 a console identical to the original's. It lists, tests and extracts (`l`, `t`, `x`) archives of all
-eight compressor settings byte-exact, and it compresses (`a`, `s`, `w32c`) with all eight, writing the
+twelve compressor settings byte-exact, and it compresses (`a`, `s`, `w32c`) with all twelve, writing the
 original's archive byte for byte on most inputs measured so far; the exceptions are under
 [Known limits](#known-limits). No original binary is needed or used at runtime, except that `w32c`
 copies the original's `nz_w32c.sfx` stub (see [Usage](#usage)).
@@ -23,7 +23,7 @@ The rule that follows is **fidelity first**. Format and output bytes are identic
 messages and switches are identical except where timing makes them unobservable; behaviour is
 identical *including the alpha's defects*, so the two binaries can be compared on equal terms and
 every difference is a bug on this side. The defects are catalogued in
-[docs/ORIGINAL_QUIRKS.md](docs/ORIGINAL_QUIRKS.md) (85 numbered items), and the maintainer's decision
+[docs/ORIGINAL_QUIRKS.md](docs/ORIGINAL_QUIRKS.md) (86 numbered items), and the maintainer's decision
 (2026-09-24) is that all of them are reproduced; fixes belong to a future separate project. The decode
 phase closed with v0.9.9-pre and the encoder has written all eight methods since v0.15.0-pre; every
 release before 1.0.0 is a pre-release. The only escape hatches are environment
@@ -54,21 +54,22 @@ its own `a` on the same inputs with the same switches (`-t1`) is the reference, 
 | Damaged and truncated archives, 8 codecs (`tests/parity/`) | 48 damaged variants of the fixtures the harness builds (`make_fixtures.sh`): 48/48 identical file sets, report lines identical in `x` 44/48, `l` 48/48, `t` 44/48 (v1.0.0-rc1, 2026-12-23); on the release package's fixtures v0.14.2-pre gave 42/48 and `x` 38/48, and `-cf`/`-cF` gave 9/12 identical file sets there on 2026-09-22, before 5be60d5 moved their single containers to the streaming path; file filters on a damaged archive 8/8 (`filter_checksum.sh`); 130/152 identical reports over 19 cut points on 64 bits, 129 on 32 (v1.0.0-rc1, 2026-12-23; 105 in v0.17.5-pre: a stored `-cn` archive cut inside its data now extracts as the original's does), ours stable run to run, the original's not on two cut `-cd` archives; damaged parallel containers, five `-p4` fixtures × seven damages: 34/35 extract the original's tree, reports identical in v0.16.0-pre, v0.17.0-pre and v0.17.1-pre (2026-09-23). The rest include the original's crashes, uninitialised memory and garbage decodes ([quirks 26, 27, 47, 51](docs/ORIGINAL_QUIRKS.md)) |
 | Writing the files (`tests/parity/sink_files.sh`): many files, name collisions, empty entries, a full disk; 4 codecs, single and `-p4` | 28/28 identical (2026-09-23); a 3000-file archive extracts whole on Windows 10. `-forceout` over a parallel container still differs; there the original's own result varies run to run |
 | Fuzzing on damaged archives, 64- and 32-bit builds, each case in a sandbox | about 13 000 inputs under ASan + UBSan and 304 under ThreadSanitizer: no invalid memory access and no data race. The campaign found two signed overflows and three ways for a forged size to claim gigabytes, all fixed; on the fixed code 1064 inputs under ASan + UBSan, 96 under ThreadSanitizer and 565 forged tables and windows gave no finding; the forged ones, on a normal build, peaked at 487 MiB (2026-12-23) |
-| Switch values at and past their limits, and archives of only empty files (`tests/parity/option_matrix.py`): exit status, console and files | 149/149 (v0.18.9-pre: 78/149) (2026-12-23) |
+| Switch values at and past their limits, and archives of only empty files (`tests/parity/option_matrix.py`): exit status, console and files | 193/193 (2026-12-23); of the 149 that do not use the `p`/`P` variants, v0.18.9-pre: 78 |
 | Console (`tests/parity/`) | 35-case CLI matrix: two known differences, `argv[0]` in the usage line and a progress interleaving (v0.15.1-pre); `a` and `s` at four budgets × three codecs identical (v0.15.0-pre); banner core count and `Threads:` identical (v0.15.3-pre) |
 
 ### Encode
 
 | what | result |
 |---|---|
-| Encode oracle (`tests/encode/oracle.sh`): all eight compressors; the `-s`, `-r`, `-sp`, `-x`, `-pN`, checksum and metadata switches; block and piece boundaries; empty, text, random, ELF, audio, image, CRLF, PGN and block-RLE inputs | 135/135 archives byte-identical, 135/135 read back by the other binary in both directions; consoles identical in 129 to 135 of 135 depending on the run (135 on 2026-09-24): extra progress redraws of ours, a different case each time |
+| Encode oracle (`tests/encode/oracle.sh`): all twelve compressors; the `-s`, `-r`, `-sp`, `-x`, `-pN`, checksum and metadata switches; block and piece boundaries; empty, text, random, ELF, audio, image, CRLF, PGN and block-RLE inputs | 179/179 archives byte-identical, 179/179 read back by the other binary in both directions (2026-12-23); the consoles differ in a few cases, others each run, only in how many times the progress is redrawn |
+| `-cdp`, `-cdP`, `-cDp`, `-cDP` (written since v1.0.0-rc1): 154 mixed corpus files and 89 images and other files | 616/616 and 356/356 archives byte-identical at `-t1`; above one thread the same bytes except where the checksum record falls ([quirk 58](docs/ORIGINAL_QUIRKS.md)) and the original's own race ([quirk 86](docs/ORIGINAL_QUIRKS.md)); a 140 MB text (128 MB window) identical too (2026-12-23) |
 | 45 BMP/TGA/TIFF/PNM images, at `-t1` | `-cn`, `-cf`, `-cF`, `-cd`, `-cD`, `-cc` 45/45; `-co`, `-cO` 44/45; the original extracts all 360 archives back to the source (2026-12-23) |
 | 127 mixed real files, at `-t1` | `-co`, `-cO`, `-cc` 126/126; the 127th has `[1]` in its name, which the original does not archive under that name (2026-12-23) |
 | 294 corpus files at `-m4m`; 45 groups of four consecutive corpus files | `-co`, `-cO`, `-cc` 294 each at `-t1`, `-t2` and `-t8`, 0 declined (`-t1` and `-t8` on v1.0.0-rc1, 2026-12-23; `-t2` on v0.18.2-pre; v0.18.1: `-co` 290/289/289, `-cO` 290/291/291); groups 45/44/45 of 45 (last measured at v0.15.2-pre) |
-| Multi-file archives of real size: five shapes, from two 3 MB files to an 18-file tree, × 8 codecs (`tests/encode/multifile_sizes.sh`) | 40/40 byte-identical at `-t1` and read by the original, which also reads the default-thread-count archives (2026-09-23) |
+| Multi-file archives of real size: five shapes, from two 3 MB files to an 18-file tree, × 12 codecs (`tests/encode/multifile_sizes.sh`) | 60/60 byte-identical at `-t1` and read by the original, which also reads the default-thread-count archives (2026-12-23) |
 | A folder of 3977 small files (19.9 MB), `a -r` (`-pN` split, reader stops at file ends, read-ahead thread, permission runs: [quirks 82, 84](docs/ORIGINAL_QUIRKS.md)) | all eight codecs at `-p4 -t1` (both Linux builds) and `-p1 -t1` (x64) byte-identical; `-cc` also at `-t2` and `-t8 -nm`; v0.18.2-pre: 0/8 at `-p4`. Not yet: `-cO` above one thread (about 3 KB of 2.9 MB, in the threaded compressor) (v0.18.3-pre, 2026-12-04) |
-| Above the automatic split (8 MB): `a -t4` of 20 MB × 8 codecs read back and extracted by the original, with its compressor count; `-t1 -p3`/`-p16` for `-co`/`-cO`/`-cc`; the original's `-cc -p12`/`-p16` read at `-t1` (`tests/encode/parallel_readback.sh`) | 16/16 (v0.17.0-pre: 6/16) (2026-09-23) |
-| Worker streams compressed on several threads (`tests/encode/parallel_determinism.sh`), the 7 compressing methods: `-p4 -t4` against `-p4 -t1` on a folder with empty, one-byte and unreadable files; the automatic split against a pool of one thread; repeated runs and runs under `MALLOC_PERTURB_`/`MALLOC_ARENA_MAX`; the self-check; and [quirk 56](docs/ORIGINAL_QUIRKS.md) for the 5 methods that run the dictionary transform, with the text in each of three streams or all, against the original's `-p3 -t1`, after one input per method has been shown to depend on the inheritance | 103/103 (2026-12-23); ThreadSanitizer found one race, a debug counter in the `-co`/`-cO` reader (fixed), and nothing after it; ASan + UBSan nothing, on the 7 methods (2026-09-24) |
+| Above the automatic split (8 MB): `a -t4` of 20 MB × 12 codecs read back and extracted by the original, with its compressor count; `-t1 -p3`/`-p16` for `-co`/`-cO`/`-cc`; the original's `-cc -p12`/`-p16` read at `-t1` (`tests/encode/parallel_readback.sh`) | 20/20 (2026-12-23) |
+| Worker streams compressed on several threads (`tests/encode/parallel_determinism.sh`), the 11 compressing methods: `-p4 -t4` against `-p4 -t1` on a folder with empty, one-byte and unreadable files; the automatic split against a pool of one thread; repeated runs and runs under `MALLOC_PERTURB_`/`MALLOC_ARENA_MAX`; the self-check; and [quirk 56](docs/ORIGINAL_QUIRKS.md) for the 9 methods that run the dictionary transform, with the text in each of three streams or all, against the original's `-p3 -t1`, after one input per method has been shown to depend on the inheritance | 171/171 (2026-12-23); ThreadSanitizer found one race, a debug counter in the `-co`/`-cO` reader (fixed), and nothing after it; ASan + UBSan nothing, on the 7 methods (2026-09-24) |
 | `-cd` across the 128 MB window (`tests/encode/large_window.sh`), and real files to 328 MB | byte-identical, memory line included, from 132 087 807 bytes to 328 MB; `-cD` too (2026-09-23) |
 | Real audio, mixed-type and image files | 54 audio, 64 mixed-type and 24 image files byte-identical under `-cf`, `-cF`, `-cd` (v0.10.0-pre) and `-cD` (v0.11.0-pre) |
 | Memory budgets (`-m`) | 100/100 archives identical over five codecs × twenty budgets (v0.11.0-pre); `-co` sizing 552/552 points (v0.14.0-pre); `-cc` sizing 91/91 and 16/64/256 MB × 3 codecs × 5 files 45/45 (v0.15.0-pre) |
@@ -128,9 +129,6 @@ tables: [Performance](https://github.com/YadeWira/nanozip-re/wiki/Performance). 
 
 ### Known limits
 
-- **Four of the twelve `-c` choices only decode.** `-cdp`, `-cdP`, `-cDp` and `-cDP` (the "parallel" variants of
-  `-cd` and `-cD`) are read, listed and tested, but `a`, `s` and `w32c` refuse them with one line and write
-  nothing: they use other match finders, which are not ported. Use `-cd` or `-cD`.
 - **A damaged archive whose first block does not decode**, of a single file: the original leaves an empty file
   behind, over an existing one too; this port leaves an existing file alone and creates none, except with
   `-cf`, where it can write the part it decoded.
@@ -252,7 +250,7 @@ nz-re l archive.nz               # list
 nz-re t archive.nz               # test: decode and verify, write nothing
 nz-re x -y -oout/ archive.nz     # into a directory; -sp strips paths; -x<glob> excludes
 nz-re a archive.nz files...      # compress with the default compressor, -co (nz_optimum1)
-nz-re a -cd -r archive.nz dir    # choose one of -cn -cf -cF -cd -cD -co -cO -cc; -r recurses (-cdp -cdP -cDp -cDP: read only)
+nz-re a -cd -r archive.nz dir    # choose one of -cn -cf -cF -cd -cdp -cdP -cD -cDp -cDP -co -cO -cc; -r recurses
 nz-re a -cO -m1.2g archive.nz f  # -m: memory budget (default 512m)
 nz-re s -cc files...             # simulate: compress and report the size, write nothing
 nz-re w32c archive files...      # self-extractor archive.exe: nz_w32c.sfx + the archive

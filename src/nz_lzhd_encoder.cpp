@@ -1,6 +1,6 @@
 // nz_lzhd_encoder.cpp -- see the header. Every routine mirrors one function of
 // the original; the comments name it.
-#include "nz_lzhd_encoder.h"
+#include "nz_lzhd_match.h"
 #include "nz_env.h"
 #include "nz_lzpf_encoder.h"
 #include "nz_cd_tokens.h"
@@ -16,11 +16,7 @@ namespace nzr::lzhd_enc {
 
 namespace {
 
-inline std::uint32_t LoadU32(const std::uint8_t* p) { std::uint32_t v; std::memcpy(&v, p, 4); return v; }
 inline std::uint32_t Rotl(std::uint32_t v, unsigned k) { return (v << k) | (v >> (32u - k)); }
-inline std::uint32_t BitLen1(std::uint32_t v) {   // 31 - clz(v), 0 for v == 0 (the original's masked bsr)
-    return v != 0u ? 31u - static_cast<std::uint32_t>(__builtin_clz(v)) : 0u;
-}
 // DAT_081b4380: 0, 2, 4, 8, ... (1 << k for k >= 1)
 inline std::uint32_t Base(std::uint32_t k) { return k == 0u ? 0u : (1u << k); }
 
@@ -45,35 +41,6 @@ const std::uint8_t* SkipTable() {
         }
     } holder;
     return holder.tbl;
-}
-
-// The word-wise compare every matcher here uses: bytes equal from `a`/`b` up to
-// `limit` (exclusive, on `a`), counted the original's way (whole words, then the
-// low half / low byte tests on the differing word).
-std::uint32_t MatchLen(const std::uint8_t* a, const std::uint8_t* b, const std::uint8_t* limit) {
-    const std::uint8_t* s = a;
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    // 8 bytes at a time while a whole 8-byte word fits before `limit` (issue #3
-    // item 3): the first differing byte, which is what the word tests below
-    // find, so the same length; and no read further past `limit` than theirs.
-    while (limit - s >= 8) {
-        std::uint64_t x, y;
-        std::memcpy(&x, s, 8); std::memcpy(&y, b, 8);
-        if (x != y) return static_cast<std::uint32_t>(s - a) + (static_cast<std::uint32_t>(__builtin_ctzll(x ^ y)) >> 3);
-        s += 8; b += 8;
-    }
-#endif
-    for (;;) {
-        if (limit <= s) return static_cast<std::uint32_t>(limit - a);
-        const std::uint32_t x = LoadU32(s) ^ LoadU32(b);
-        if (x != 0u) {
-            const bool lo0 = (x & 0xffffu) == 0u;
-            const std::uint8_t* stop = s + (lo0 ? 2u : 0u) + ((((x >> (lo0 ? 16u : 0u)) & 0xffu) == 0u) ? 1u : 0u);
-            if (limit < stop) stop = limit;
-            return static_cast<std::uint32_t>(stop - a);
-        }
-        s += 4; b += 4;
-    }
 }
 
 }  // namespace
@@ -110,13 +77,13 @@ void Window::Append(const std::uint8_t* s, std::uint32_t n) {
 }
 
 // ---------------------------------------------------------------- finder
-void Finder::Init(std::uint32_t window) {
+void Finder::Init(std::uint32_t window, std::uint32_t per) {
     win = window;
     std::uint32_t a = window - 1u; if (a < 0xffffu) a = 0xffffu;
     const std::uint32_t b = BitLen1(a);
     shift = 31u - b;
     tagmask = static_cast<std::uint8_t>((1u << shift) - 1u);
-    std::uint32_t c = window - 1u; if (c < 0xffffu) c = 0xffffu;
+    std::uint32_t c = per - 1u; if (c < 0xffffu) c = 0xffffu;
     const std::uint32_t bb = BitLen1(c);
     const std::uint32_t m = (1u << ((bb - 3u) & 31u)) - 1u;
     bmask = m & 0xfffffffcu;
@@ -130,19 +97,24 @@ void Finder::Clear() {   // FUN_0805c4d0
     std::fill(table2.begin(), table2.end(), 0u);
 }
 
-std::uint64_t FinderTableBytes(std::uint32_t window) {   // FUN_0805c4b0
-    std::uint32_t c = window - 1u; if (c < 0xffffu) c = 0xffffu;
+static std::uint64_t FinderTableBytes(std::uint32_t window, std::uint32_t per) {   // FUN_0805c4b0
+    std::uint32_t c = per - 1u; if (c < 0xffffu) c = 0xffffu;
     const std::uint32_t m = (1u << ((BitLen1(c) - 3u) & 31u)) - 1u;
     const std::uint64_t main = static_cast<std::uint64_t>(m & 0xfffffffcu) * 4u;
     if (0x7ffffffu < window) return main + 0x14u + static_cast<std::uint64_t>(m >> 3u) * 4u;
     return main + 0x10u;
+}
+std::uint64_t FinderTableBytes(std::uint32_t window) { return FinderTableBytes(window, window); }
+std::uint64_t LzMemoryBytes(std::uint32_t window, unsigned threads, int mode) {
+    const unsigned parts = mode != 0 ? FinderPartitions(threads) : 1u;
+    return window + parts * (FinderTableBytes(window, window / parts) + 0x30000ull) + 0xe0080ull * threads;
 }
 
 // FUN_0805c530: the second table's probe, at one position in sixteen when there
 // are 64 bytes or more left. Its key hashes the 16 bytes at the position; the
 // entry is replaced whatever it held, and the offset is written as soon as the
 // candidate passes the tag and range checks, before its length is known.
-static std::uint32_t ProbeLong(Finder& f, const std::uint8_t* base, std::uint32_t size, std::uint32_t pos,
+std::uint32_t ProbeLong(Finder& f, const std::uint8_t* base, std::uint32_t size, std::uint32_t pos,
                         std::uint32_t vend, std::uint32_t remaining, std::uint32_t h, std::uint32_t& off) {
     if (remaining <= 0x3fu) return 0u;
     const std::uint8_t* const cur = base + pos;
@@ -160,11 +132,18 @@ static std::uint32_t ProbeLong(Finder& f, const std::uint8_t* base, std::uint32_
     return MatchLen(cand, cur, cand + std::min(remaining, size - cpos));
 }
 
-void State::Init(std::uint32_t window, bool lzhds) {
+void State::Init(std::uint32_t window, bool lzhds, int m, unsigned t, unsigned streams) {
+    mode = m;
+    threads = std::min(std::max(t, 1u), 16u);
+    parts = mode != 0 ? FinderPartitions(threads) : 1u;
+    crew = mode != 0 ? MakeCrew(threads / std::max(streams, 1u)) : nullptr;
     win.Init(window);
     hds.reset();
-    if (lzhds) { hds = std::make_unique<Hds>(); hds->Init(window); }
-    finder.Init(window);
+    if (lzhds) { hds = std::make_unique<Hds>(); hds->Init(window, parts); }
+    // (under -cD this one is never used)
+    finder.Init(window, window / parts);
+    more.assign(lzhds ? 0u : parts - 1u, Finder{});
+    for (Finder& f : more) f.Init(window, window / parts);
     cont = 0;
     tb.Reset();
     lits.assign(0x8000u + 64u, 0);
@@ -179,7 +158,7 @@ void State::Init(std::uint32_t window, bool lzhds) {
 // ---------------------------------------------------------------- FUN_0805e190
 void SparseAppend(State& st, std::uint32_t n) {
     Window& w = st.win;
-    Finder& f = st.finder;
+    const std::uint32_t P1 = st.parts - 1u;
     w.Slide(n);
     // (the caller copied the bytes in already: Append happened before)
     st.cont += n;
@@ -188,7 +167,8 @@ void SparseAppend(State& st, std::uint32_t n) {
     const std::uint32_t endpos = p + n;
     auto ins = [&](std::uint32_t at) {
         const std::uint32_t wv = LoadU32(base + at);
-        const std::uint32_t h = (wv >> 19u) ^ (wv * 0x923249u);
+        const std::uint32_t h0 = (wv >> 19u) ^ (wv * 0x923249u), h = h0 + (wv & P1);
+        Finder& f = st.FinderAt(h0 & P1);
         std::uint32_t* b = &f.table[(h & f.bmask)];
         b[3] = b[2]; b[2] = b[1]; b[1] = b[0];
         b[0] = ((h >> ((32u - f.shift) & 31u)) & f.tagmask) + (at << (f.shift & 31u));
@@ -563,7 +543,7 @@ static std::uint32_t LzEstimate(State& st, const std::uint8_t* p, std::uint32_t 
         if (0x400u < k) return 0u;
     }
     const std::uint8_t* const skip = SkipTable();
-    const Finder& f = st.finder;
+    const std::uint32_t P1 = st.parts - 1u;
     std::vector<const std::uint8_t*> tbl(0x2000, p);
     const std::uint8_t* q = p + 1;
     std::uint32_t sel = 0, remaining = n - 1u, span = n, total = 0, run = 0;
@@ -581,7 +561,8 @@ static std::uint32_t LzEstimate(State& st, const std::uint8_t* p, std::uint32_t 
                 bool matched = 3u < L;
                 if (!matched && 3u < rem) {
                     const std::uint32_t wv = LoadU32(cur);
-                    const std::uint32_t h2 = (wv >> 19u) ^ (wv * 0x923249u);
+                    const std::uint32_t h0 = (wv >> 19u) ^ (wv * 0x923249u), h2 = h0 + (wv & P1);
+                    const Finder& f = st.FinderAt(h0 & P1);
                     const std::uint32_t e = f.table[(f.bmask + 3u) & h2];
                     if (e != 0u && ((h2 >> ((32u - f.shift) & 31u)) & f.tagmask) == (f.tagmask & e)) {
                         const std::uint8_t* cand2 = st.win.base + (e >> (f.shift & 31u));
@@ -805,7 +786,7 @@ lz_path:
             std::uint32_t guard; std::memcpy(&guard, st.win.base + st.win.pos + len, 4);
             st.win.Append(buf, len);
             if (len < 0x100u) { if (st.hds) HdsAppend(st, len); else SparseAppend(st, len); lit_size = len; }
-            else lit_size = st.hds ? HdsEncodeChunk(st, len) : LzEncodeChunk(st, len);
+            else lit_size = st.hds ? HdsEncodeChunk(st, len) : st.mode != 0 ? LzEncodeChunkVariant(st, len) : LzEncodeChunk(st, len);
             std::memcpy(st.win.base + st.win.pos, &guard, 4);
             if (lit_size + 0x10u + (lit_size >> 7u) < len) WriteChunk(st, st.lits.data(), lit_size, len, flags, text_param, rle_side, out);
             else {

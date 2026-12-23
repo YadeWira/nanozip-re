@@ -82,7 +82,7 @@ d = bytearray(open('k1.nz', 'rb').read()); d[len(d) // 2] ^= 1; open('k2.nz', 'w
 same k1.nz k1.nz && ! same k1.nz k2.nz && ! same k1.nz k3.nz && ok || bad "same_streams.py does not tell a changed archive"
 alternated=0
 # ---------------------------------------------------------------- a-d
-for c in cf cF cd cD co cO cc; do
+for c in cf cF cd cD cdp cdP cDp cDP co cO cc; do
     A="$OURS a -$c -r -y"
     enc s1.nz NZ_THREADS=1 $A -p4 -t4
     enc s4.nz $A -p4 -t4
@@ -107,7 +107,7 @@ echo "  $alternated of 7 -p4 -t4 archives have streams that alternate"
 
 # ---------------------------------------------------------------- e: quirk 56
 have_orig=0; [ -x "$ORIG" ] && have_orig=1
-for c in cd cD co cO cc; do
+for c in cd cD cdp cdP cDp cDP co cO cc; do
     sensitive=0
     for f in w0 w1 w2 all; do
         rm -f q1.nz q3.nz qi.nz

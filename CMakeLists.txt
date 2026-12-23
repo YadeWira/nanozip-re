@@ -33,6 +33,7 @@ set(RECON_SOURCES
     src/nz_optimum_seg.cpp
     src/nz_optimum_param1.cpp
     src/nz_lzhds_encoder.cpp
+    src/nz_lzhd_parallel.cpp
     src/nz_cm.cpp
     src/nz_cd_tokens.cpp
     src/nz_cd_texttransform_dict.cpp

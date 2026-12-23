@@ -30,8 +30,6 @@ and nz_w32c.sfx to a folder that is already in it.
 
 Notes
 -----
-- -cdp, -cdP, -cDp and -cDP archives can be read but not written yet: use
-  -cd or -cD.
 - The x86 build runs on Windows XP SP3 and later, the x64 build on Vista
   and later (64-bit Windows). The x64 build is the faster one; use the x86
   build on 32-bit Windows. On 64-bit Windows the x86 build can use up to
@@ -47,8 +45,7 @@ nanozip-re @VERSION@ para Windows (@ARCH@)
 
 nanozip-re es una reimplementación de NanoZip 0.09a (Sami Runsas): lee
 cualquier archivo de NanoZip y escribe archivos que el original puede leer,
-casi siempre con los mismos bytes. Los de -cdp, -cdP, -cDp y -cDP se leen,
-pero todavía no se escriben: usa -cd o -cD.
+casi siempre con los mismos bytes.
 
 nz-re.exe es el programa de línea de comandos (se usa como el nz.exe
 original); nz_w32c.sfx es el stub autoextraíble original de NanoZip 0.09a,

@@ -8,7 +8,7 @@
 // transliteration of one function of the original, named in its comment; the
 // goto structure of FUN_08061d00 is kept as labelled states because the
 // decoder (nz_lzhds.cpp) mirrors the same odd corners.
-#include "nz_lzhd_encoder.h"
+#include "nz_lzhd_match.h"
 #include "nz_env.h"
 
 #include <algorithm>
@@ -20,13 +20,7 @@ namespace nzr::lzhd_enc {
 
 namespace {
 
-constexpr std::uint32_t kK = 0x104070bu;   // the rolling hash multiplier
-
-inline std::uint32_t LoadU32(const std::uint8_t* p) { std::uint32_t v; std::memcpy(&v, p, 4); return v; }
-inline std::uint16_t LoadU16(const std::uint8_t* p) { std::uint16_t v; std::memcpy(&v, p, 2); return v; }
-inline std::uint32_t BitLen1(std::uint32_t v) {   // 31 - clz(v), 0 for 0
-    return v != 0u ? 31u - static_cast<std::uint32_t>(__builtin_clz(v)) : 0u;
-}
+constexpr std::uint32_t kK = kHdsK;   // the rolling hash multiplier
 
 // DAT_08171d40: c * K^256, what leaves the 256-byte window (FUN_08059b20 builds it).
 const std::uint32_t* OutTable() {
@@ -87,34 +81,9 @@ struct CostTables {
 };
 const CostTables& Costs() { static const CostTables t; return t; }
 
-// The word-wise compare (bytes equal from a/b up to `limit` on a).
-std::uint32_t MatchLen(const std::uint8_t* a, const std::uint8_t* b, const std::uint8_t* limit) {
-    const std::uint8_t* s = a;
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    // 8 bytes at a time while a whole 8-byte word fits before `limit` (issue #3
-    // item 3): the first differing byte, which is what the word tests below
-    // find, so the same length; and no read further past `limit` than theirs.
-    while (limit - s >= 8) {
-        std::uint64_t x, y;
-        std::memcpy(&x, s, 8); std::memcpy(&y, b, 8);
-        if (x != y) return static_cast<std::uint32_t>(s - a) + (static_cast<std::uint32_t>(__builtin_ctzll(x ^ y)) >> 3);
-        s += 8; b += 8;
-    }
-#endif
-    for (;;) {
-        if (limit <= s) return static_cast<std::uint32_t>(limit - a);
-        const std::uint32_t x = LoadU32(s) ^ LoadU32(b);
-        if (x != 0u) {
-            const bool lo0 = (x & 0xffffu) == 0u;
-            const std::uint8_t* stop = s + (lo0 ? 2u : 0u) + ((((x >> (lo0 ? 16u : 0u)) & 0xffu) == 0u) ? 1u : 0u);
-            if (limit < stop) stop = limit;
-            return static_cast<std::uint32_t>(stop - a);
-        }
-        s += 4; b += 4;
-    }
-}
-
 }  // namespace
+
+const std::uint32_t* HdsOutTable() { return OutTable(); }
 
 // ---------------------------------------------------------------- objects
 void HdsLrHash::Init(std::uint32_t window) {
@@ -185,9 +154,11 @@ void HdsBitWriter::PutEG(std::uint32_t v) {   // FUN_080c09f0 -> FUN_080c0970 ->
     Put(v & ((mv >= 32u) ? 0xffffffffu : ((1u << mv) - 1u)), mv);
 }
 
-void Hds::Init(std::uint32_t window) {
+void Hds::Init(std::uint32_t window, unsigned parts) {
     lr.Init(window);
-    finder.Init(window, window);
+    finder.Init(window, window / parts);
+    more.assign(parts - 1u, HdsFinder{});
+    for (HdsFinder& f : more) f.Init(window, window / parts);
     ctx.assign(0x4000u, 0u);
     ResetCtx();
     // FUN_0805d330: the code ring, its sum, the tables
@@ -215,14 +186,15 @@ void Hds::ResetSelection(std::uint32_t pos) {   // FUN_080bf3f0(obj+0x4a00, base
     f8 = 0; e8 = 0; e4 = 0; f0 = 0; ec = 0; f4 = 0x11;
 }
 
-std::uint64_t HdsMemoryBytes(std::uint32_t window, unsigned threads) {   // FUN_0805d3d0
-    HdsFinder f; f.Size(window, window);   // the figure needs the masks, not 2 x 4(mask+1) zeroed bytes
+std::uint64_t HdsMemoryBytes(std::uint32_t window, unsigned threads, int mode) {   // FUN_0805d3d0
+    const unsigned parts = mode != 0 ? FinderPartitions(threads) : 1u;
+    HdsFinder f; f.Size(window, window / parts);   // the figure needs the masks, not the zeroed tables
     const std::uint32_t q = (window - 1u) >> 6u;
     const std::uint32_t bits = (q != 0u ? BitLen1(q) : 0u) + 1u;
     // FUN_080bf740: window + 0x40 + two FUN_080c1120(.., 0xf) objects of 0xa0000 each
     return static_cast<std::uint64_t>(window) + 0x140040ull
-         + (static_cast<std::uint64_t>(f.hmask) + f.cmask + 2u) * 4u
-         + 0xe0080ull * threads + ((1ull << bits) + 0u) * 4u + 0x30000ull;
+         + parts * ((static_cast<std::uint64_t>(f.hmask) + f.cmask + 2u) * 4u + 0x30000ull)
+         + 0xe0080ull * threads + (1ull << bits) * 4u;
 }
 
 // ---------------------------------------------------------------- FUN_0805da50
@@ -238,7 +210,7 @@ void HdsAppend(State& st, std::uint32_t n) {
     const std::uint32_t* const T = OutTable();
     std::uint32_t hash = 0;
     for (std::uint32_t i = 0; i < 0x100u; ++i) hash = hash * kK + base[pos + i];
-    HdsFinder& f = h.finder;
+    const std::uint32_t P1 = st.parts - 1u;
     std::uint32_t* const lrt = h.lr.table.data();
     if (n >= 9u) {
         std::uint32_t m = n - 8u;
@@ -250,7 +222,9 @@ void HdsAppend(State& st, std::uint32_t n) {
                 for (std::uint32_t k = 0; k < 4u; ++k) {
                     const std::uint32_t p = pos + k;
                     const std::uint32_t v = LoadU32(base + p);
-                    const std::uint32_t hidx = ((v >> 19u) ^ v) & f.hmask;
+                    const std::uint32_t h0 = (v >> 19u) ^ v;
+                    HdsFinder& f = h.FinderAt(h0 & P1);
+                    const std::uint32_t hidx = (h0 + (v & P1)) & f.hmask;
                     const std::uint32_t old = f.head[hidx];
                     f.head[hidx] = (LoadU32(base + p) & f.tag) | p;
                     f.chain[p & f.cmask] = old;
@@ -279,7 +253,7 @@ std::uint32_t HdsEstimate(State& st, const std::uint8_t* p, std::uint32_t n) {
 static std::uint32_t HdsEstimateImpl(State& st, const std::uint8_t* p, std::uint32_t n) {
     if (n <= 0x10u) return n;
     Hds& h = *st.hds;
-    const HdsFinder& f = h.finder;
+    const std::uint32_t P1 = st.parts - 1u;
     const std::uint8_t* const base = st.win.base;
     static thread_local std::vector<const std::uint8_t*> tbl(0x2000u);
     for (auto& e : tbl) e = p;
@@ -292,7 +266,9 @@ static std::uint32_t HdsEstimateImpl(State& st, const std::uint8_t* p, std::uint
         const std::uint32_t v = LoadU32(q);
         bool chain_done = false;
         if (rem >= 4u) {
-            const std::uint32_t hidx = ((v >> 19u) ^ v) & f.hmask;
+            const std::uint32_t h0 = (v >> 19u) ^ v;
+            const HdsFinder& f = h.FinderAt(h0 & P1);
+            const std::uint32_t hidx = (h0 + (v & P1)) & f.hmask;
             const std::uint32_t e = f.head[hidx];
             if ((f.tag & v) == (f.tag & e) && e != 0u) {
                 const std::uint8_t* cand = base + (e & f.mask);
@@ -329,7 +305,11 @@ static std::uint32_t HdsEstimateImpl(State& st, const std::uint8_t* p, std::uint
 // chunk: per thread, so concurrent workers do not race on it.
 static thread_local int g_hds_chunk_no = 0;
 static thread_local bool g_trace_ms = false;
-std::uint32_t HdsEncodeChunk(State& st, std::uint32_t n) {
+// `kMode`: 0 is -cD itself. The p/P variants (FUN_08063520, FUN_08065bc0) are the
+// same coder with the matches found beforehand and chosen another way: only
+// SEARCH differs, and what it leaves for the token.
+template <int kMode>
+static std::uint32_t HdsEncodeChunkT(State& st, std::uint32_t n) {
     Hds& h = *st.hds;
     ++g_hds_chunk_no;
     { const char* e = NZ_ENV("NZ_TRACE_LZHDS_MS"); g_trace_ms = e && std::atoi(e) == g_hds_chunk_no; }
@@ -374,13 +354,19 @@ std::uint32_t HdsEncodeChunk(State& st, std::uint32_t n) {
     std::uint32_t c = 0, code = 0;              // local_270, local_25c
     std::uint32_t mlen = 0, dist = 0, cls = 0, adj = 0, rcode = 0;   // local_294, local_298, iVar8, local_284
     bool have_rep = false;
+    const std::uint32_t total = n;
+    OptPath path;                               // kMode 2
+    if constexpr (kMode == 1) FindMatchesHds(st, n, LazyLimit(n));
+    if constexpr (kMode == 2) { FindMatchesHds(st, n, OptLimit(n, true)); path.Begin(st, n, true); }
     const std::uint8_t* const lowest = w.mem.data();
     enum { SEARCH, LITERAL, RUN_END, RAW, PRED_START, PRED_EMIT, MTFUPDATE, FINISH } state;
 
-    for (std::uint32_t i = 0; i < 0x100u; ++i) hash = hash * kK + base[pos + i];
-    if (pos == 0u) {
-        lrt[lrmask & hash] = hash & 0xffc00000u;
-        hash = (base[pos + 0x100u] + hash * kK) - T[base[pos]];
+    if constexpr (kMode == 0) for (std::uint32_t i = 0; i < 0x100u; ++i) hash = hash * kK + base[pos + i];
+    if (pos == 0u && kMode != 2) {
+        if constexpr (kMode == 0) {
+            lrt[lrmask & hash] = hash & 0xffc00000u;
+            hash = (base[pos + 0x100u] + hash * kK) - T[base[pos]];
+        }
         slot = 1; litctr = 1;
         state = LITERAL;
     } else {
@@ -392,6 +378,12 @@ std::uint32_t HdsEncodeChunk(State& st, std::uint32_t n) {
         switch (state) {
         case SEARCH: {
             const std::uint8_t* const p = base + pos;
+            if constexpr (kMode == 2) {
+                const OptPath::Step sp = path.Next(total - n);
+                if (sp.literal) { ++litctr; slot = litctr & 0xffu; state = LITERAL; break; }
+                rcode = sp.sel; mlen = sp.len;
+                adj = rcode < 4u ? 2u : 4u + HdsOffsetClass(rcode - 3u);
+            } else {
             // the four rep offsets, first match wins
             have_rep = false; rcode = 0;
             for (std::uint32_t i = 0; i < 4u; ++i) {
@@ -404,6 +396,19 @@ std::uint32_t HdsEncodeChunk(State& st, std::uint32_t n) {
                     break;
                 }
             }
+            bool newoff = false;
+            if constexpr (kMode == 1) {
+                const MatchTable::Entry* const look = st.matches.Look(total - n);
+                const MatchTable::Entry m = look[0];
+                const std::uint32_t next = look[1].len, next2 = look[2].len;
+                mlen = m.len; dist = m.dist; cls = HdsOffsetClass(dist);
+                bool rep_wins = have_rep && next * 4u <= rcode + 0x14u;
+                if (cls + minbase + (0x100000u < dist ? 1u : 0u) <= mlen) {
+                    rep_wins = rep_wins && mlen * 4u <= rcode + 8u;
+                    newoff = !rep_wins && next <= mlen && next2 <= mlen + 2u;
+                }
+                if (!rep_wins && !newoff) { ++litctr; slot = litctr & 0xffu; state = LITERAL; break; }
+            } else {
             // the long-range table
             std::uint32_t* const le = lrt + (lrmask & hash);
             const std::uint32_t e = *le;
@@ -497,7 +502,6 @@ std::uint32_t HdsEncodeChunk(State& st, std::uint32_t n) {
             if (g_trace_ms) std::fprintf(stderr, "M pos=%u mlen=%u dist=%u depth=%u rcode=%u hash=%08x\n", pos, mlen, dist, depth, rcode, hash);
             cls = (0x3fffu < dist ? 1u : 0u) + (0x3ffu < dist ? 1u : 0u) + (0x7fffffu < dist ? 1u : 0u);
             const std::uint32_t minlen = (0x100000u < dist ? 1u : 0u) + (0x40000u < dist ? 1u : 0u) + minbase + cls;
-            bool newoff = false;
             if (mlen < minlen) {
                 mlen = 0;
                 if (!have_rep) { ++litctr; slot = litctr & 0xffu; state = LITERAL; break; }
@@ -505,10 +509,11 @@ std::uint32_t HdsEncodeChunk(State& st, std::uint32_t n) {
                 if (mlen == 0u) { if (!have_rep) { ++litctr; slot = litctr & 0xffu; state = LITERAL; break; } }
                 else if (!have_rep) newoff = true;
             }
+            }
             if (!newoff) {
                 // LAB_080621b8: the rep match, unless the new offset is longer by two
                 const std::uint32_t rlen = rcode >> 2u;
-                if (rlen + 1u < mlen) newoff = true;
+                if (kMode == 0 && rlen + 1u < mlen) newoff = true;
                 else {
                     const std::uint32_t sel = rcode & 3u;
                     const std::uint32_t roff = rep[sel];
@@ -527,10 +532,11 @@ std::uint32_t HdsEncodeChunk(State& st, std::uint32_t n) {
                 rep[3] = rep[2]; rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = negoff;
                 dist = negoff;
             }
+            }
             // the token
             tok.push_back(since - n); tok.push_back(rcode); tok.push_back(mlen - adj);
             ++pos;
-            {
+            if constexpr (kMode == 0) {
                 // hash-chain entries for the matched bytes, sparse for long matches
                 std::uint32_t count = mlen - 1u;
                 const std::uint8_t* ptr = base + pos;
@@ -551,7 +557,7 @@ std::uint32_t HdsEncodeChunk(State& st, std::uint32_t n) {
                     ptr = ptr2 + 1; pp = pp2 + 1u;
                 }
             }
-            {
+            if constexpr (kMode == 0) {
                 const std::uint32_t m1 = mlen - 1u;
                 if (m1 < 0x100u) {
                     for (std::uint32_t k = 0; k < m1; ++k) {
@@ -742,14 +748,17 @@ std::uint32_t HdsEncodeChunk(State& st, std::uint32_t n) {
             bw.Flush();
             h.ratebits.assign(bw.buf, bw.buf + bw.cur);
             st.tb.trailing_lit = since;
-            f.depth = depth;
-            h.lr.hash = hash;
+            if constexpr (kMode == 0) { f.depth = depth; h.lr.hash = hash; }
             w.pos = pos;
             h.ctx_index = static_cast<std::uint32_t>((ctxp - ctx0) >> 6u);
             return static_cast<std::uint32_t>(out - lit);
         }
         }
     }
+}
+
+std::uint32_t HdsEncodeChunk(State& st, std::uint32_t n) {
+    return st.mode == 0 ? HdsEncodeChunkT<0>(st, n) : st.mode == 1 ? HdsEncodeChunkT<1>(st, n) : HdsEncodeChunkT<2>(st, n);
 }
 
 }  // namespace nzr::lzhd_enc

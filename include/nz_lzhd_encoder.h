@@ -16,7 +16,12 @@ namespace nzr::lzhd_enc {
 
 // FUN_0805c4b0: the finder table's byte count for the Compressor line; the text
 // object's size (FUN_080b88b0) for the same line.
-std::uint64_t FinderTableBytes(std::uint32_t window);
+std::uint64_t FinderTableBytes(std::uint32_t window);   // the table of a finder sized for `window`
+// The Compressor line's LZ object of -cd and its p/P variants (FUN_0805d590).
+std::uint64_t LzMemoryBytes(std::uint32_t window, unsigned threads, int mode);
+// The p/P variants split the finder in this many: the largest power of two not
+// above the thread count, 16 at most (DAT_08183624).
+inline unsigned FinderPartitions(unsigned threads) { unsigned p = 1; while (p < 16u && p * 2u <= threads) p *= 2u; return p; }
 constexpr std::uint64_t kTextObjectBytes = 0;   // TODO from FUN_080b88b0
 
 // FUN_080b1d50: the bounded varint (the byte count follows `limit`).
@@ -43,7 +48,7 @@ struct Finder {
     std::uint8_t tagmask = 0;
     std::vector<std::uint32_t> table;
     std::vector<std::uint32_t> table2;   // empty below a 128 MB window
-    void Init(std::uint32_t window);
+    void Init(std::uint32_t window, std::uint32_t per);   // `per`: what the tables are sized for
     void Clear();
 };
 
@@ -91,6 +96,8 @@ struct HdsBitWriter {
 struct Hds {
     HdsLrHash lr;
     HdsFinder finder;
+    std::vector<HdsFinder> more;                 // the other partitions' (p/P variants)
+    HdsFinder& FinderAt(std::uint32_t k) { return k == 0u ? finder : more[k - 1u]; }
     std::vector<std::uint8_t> ctx;               // obj+0x20: 256 contexts x (32 ranks + 32-byte presence bitmap)
     std::uint32_t ctx_index = 0;                 // obj+4
     // obj+0x4a00: the distance-selection block, reset per chunk (FUN_080bf3f0)
@@ -106,12 +113,63 @@ struct Hds {
     std::uint32_t ring_idx = 0, ring_sum = 0x800;
     HdsBitWriter rate;
     std::vector<std::uint8_t> ratebits;          // the chunk's field: what FUN_080bf4b0 appends
-    void Init(std::uint32_t window);
+    void Init(std::uint32_t window, unsigned parts);
     void ResetCtx();                              // FUN_080beea0 (vtable slot 4)
     void ResetSelection(std::uint32_t pos);       // FUN_080bf3f0
 };
 
+// The p/P variants' match table: per finder partition, the match at each position
+// of the chunk (length 0: none). The reader takes the longest, the first
+// partition's on a tie.
+struct MatchTable {
+    static constexpr std::uint32_t kStride = 0x8000u + 64u;   // the look-ahead reads two past the chunk
+    struct Entry { std::uint32_t len = 0, dist = 0; };
+    unsigned parts = 0;
+    std::vector<std::uint16_t> len;
+    std::vector<std::uint32_t> dist;
+    void Begin(unsigned p) {
+        if (parts != p) { parts = p; len.assign(p * kStride, 0u); dist.assign(p * kStride, 0u); }
+        look_at_ = 0xffffffffu;
+    }
+    Entry At(std::uint32_t i) const {
+        std::uint32_t k = i, best = len[i];
+        for (std::uint32_t q = i + kStride; q < len.size(); q += kStride) if (best < len[q]) { best = len[q]; k = q; }
+        return Entry{best, dist[k]};
+    }
+    // `i` and the two positions after it, for a reader that mostly moves by one
+    const Entry* Look(std::uint32_t i) {
+        if (i == look_at_ + 1u && look_at_ != 0xffffffffu) { look_[0] = look_[1]; look_[1] = look_[2]; look_[2] = At(i + 2u); }
+        else { look_[0] = At(i); look_[1] = At(i + 1u); look_[2] = At(i + 2u); }
+        look_at_ = i;
+        return look_;
+    }
+private:
+    Entry look_[3];
+    std::uint32_t look_at_ = 0xffffffffu;
+};
+class Crew;   // the p/P variants' worker threads (nz_lzhd_parallel.cpp)
+// One of the P variants' path finders (FUN_0806aa60 / FUN_0806a1f0).
+struct OptParser {
+    struct Node { std::uint32_t cost = 0xffffffffu, sel = 0; std::uint16_t len = 0, back = 0; std::uint32_t rep[4] = {0, 0, 0, 0}; };
+    std::vector<Node> node;
+    std::int32_t epoch = 0;
+    std::uint32_t end = 0;             // the node the path ends at
+    void Run(const Window& w, const MatchTable& t, std::uint32_t chunk_pos, std::uint32_t at, std::uint32_t len,
+             std::uint32_t limit, const std::uint8_t* lens, bool fresh, bool lzhds);
+};
+
 struct State {
+    int mode = 0;                      // 0: -cd/-cD, 1: the p variants, 2: the P ones
+    unsigned parts = 1, threads = 1;   // finder partitions; the engine's threads (16 at most)
+    std::vector<Finder> more;          // partitions 1.. of `finder`
+    Finder& FinderAt(std::uint32_t k) { return k == 0u ? finder : more[k - 1u]; }
+    MatchTable matches;
+    // the chunk's words and hashes, and its positions grouped by partition
+    std::vector<std::uint32_t> words, hashes;
+    std::vector<std::uint16_t> by_part;
+    std::uint32_t part_at[17] = {0};
+    std::vector<OptParser> parsers;
+    std::shared_ptr<Crew> crew;        // null: everything on the calling thread, same bytes
     std::unique_ptr<Hds> hds;          // -cD only
     Window win;
     Finder finder;
@@ -131,7 +189,7 @@ struct State {
     // each new worker left 14/14 archives unchanged -- and nondeterministic once
     // workers run concurrently).
     std::vector<std::uint8_t> chunk_mem;
-    void Init(std::uint32_t window, bool lzhds = false);
+    void Init(std::uint32_t window, bool lzhds = false, int mode = 0, unsigned threads = 1, unsigned streams = 1);
 };
 
 // -cD: FUN_08061d00 (mode 0 of FUN_08066fb0), FUN_0805da50, FUN_0805e6a0, and the
@@ -139,11 +197,13 @@ struct State {
 std::uint32_t HdsEncodeChunk(State& st, std::uint32_t n);
 void HdsAppend(State& st, std::uint32_t n);
 std::uint32_t HdsEstimate(State& st, const std::uint8_t* p, std::uint32_t n);
-std::uint64_t HdsMemoryBytes(std::uint32_t window, unsigned threads);
+std::uint64_t HdsMemoryBytes(std::uint32_t window, unsigned threads, int mode);
 
 // FUN_0805f640 after the window append: parse `n` bytes at the window cursor into
 // tokens (State::tb) and literals (State::lits); returns the literal count.
 std::uint32_t LzEncodeChunk(State& st, std::uint32_t n);
+// ... and the p/P variants' (FUN_080600a0, FUN_08060b20).
+std::uint32_t LzEncodeChunkVariant(State& st, std::uint32_t n);
 // FUN_0805e190: a chunk that bypasses the parser still feeds sparse hash entries.
 void SparseAppend(State& st, std::uint32_t n);
 // FUN_0808aff0 + FUN_0808ab90 + FUN_0808b6b0: tokens -> coded columns -> bytes.

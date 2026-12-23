@@ -12036,10 +12036,6 @@ std::string FormatCompressorLine(const LegacyCnContext& ctx, std::size_t k, bool
     return line;
 }
 
-void PrintDecodeOnlyCompressor(std::ostream& os) {
-    os << "nanozip-re: -cdp, -cdP, -cDp and -cDP archives can be read but not written yet; use -cd or -cD.\n";
-}
-
 void PrintDecodeHeader(std::ostream& os, const LegacyCnContext& ctx, const CliOptions& options, bool test_mode) {
     const bool verbose = options.verbose;
     os << "Archive: " << ctx.archive_path << '\n';
@@ -15320,8 +15316,16 @@ private:
     bool bad_ = false;
 };
 
+int LzhdVariant(Compressor c) {
+    return c == Compressor::kLzhdParallel || c == Compressor::kLzhdsParallel ? 1
+         : c == Compressor::kLzhdParallelExtra || c == Compressor::kLzhdsParallelExtra ? 2 : 0;
+}
+bool LzhdVariantIsHds(Compressor c) { return c == Compressor::kLzhdsParallel || c == Compressor::kLzhdsParallelExtra; }
+
 struct EncodeCodec {
     unsigned p0 = 0;
+    int variant = 0;               // -cd/-cD: 1 for the `p` match finder, 2 for `P` (not recorded in the archive)
+    unsigned streams = 1;          // how many compressors share the threads
     std::uint32_t co_window = 0;
     std::unique_ptr<nzr::lzpf_enc::State> lz;
     std::unique_ptr<nzr::lzhd_enc::State> cd;
@@ -15388,7 +15392,8 @@ struct EncodeCodec {
     }
     const char* Label() const {
         return p0 == 0u ? "none" : p0 == 1u ? "nz_lzpf" : p0 == 2u ? "nz_lzpf_large"
-             : p0 == 3u ? "nz_lzhd" : p0 == 4u ? "nz_lzhds" : p0 == 5u ? "nz_optimum1"
+             : p0 == 3u ? (variant == 0 ? "nz_lzhd" : variant == 1 ? "nz_lzhd_parallel" : "nz_lzhd_parallel_extra")
+             : p0 == 4u ? (variant == 0 ? "nz_lzhds" : variant == 1 ? "nz_lzhds_parallel" : "nz_lzhds_parallel_extra") : p0 == 5u ? "nz_optimum1"
              : p0 == 6u ? "nz_optimum2" : "nz_cm";
     }
     // FUN_0805a110: the working set the Compressor line reports -- the window, the
@@ -15441,14 +15446,13 @@ struct EncodeCodec {
             (void)threads;
             return LegacyCmFamilyWorkingSet(ctx, window) + 0x280000ull;
         }
-        if (p0 == 4u) return 0x210000ull + nzr::lzhd_enc::kTextObjectBytes + nzr::lzhd_enc::HdsMemoryBytes(static_cast<std::uint32_t>(window), threads);   // FUN_0805ed20 + FUN_0805d3d0
+        if (p0 == 4u) return 0x210000ull + nzr::lzhd_enc::kTextObjectBytes + nzr::lzhd_enc::HdsMemoryBytes(static_cast<std::uint32_t>(window), threads, variant);   // FUN_0805ed20 + FUN_0805d3d0
         if (p0 >= 3u) {
             // FUN_0805ed20: the image object (0x210000) + the text object + the LZ
             // object (FUN_0805d590: window, the finder table, one 0xe0080 token
             // buffer per thread -- FUN_0805ed90 allocates DAT_08183620 + 1 of them,
             // the thread count being kept zero-based -- and 0x30000 per finder)
-            const std::uint64_t finder = nzr::lzhd_enc::FinderTableBytes(static_cast<std::uint32_t>(window));
-            return 0x210000ull + nzr::lzhd_enc::kTextObjectBytes + window + finder + 0xe0080ull * threads + 0x30000ull;
+            return 0x210000ull + nzr::lzhd_enc::kTextObjectBytes + nzr::lzhd_enc::LzMemoryBytes(static_cast<std::uint32_t>(window), threads, variant);
         }
         return window + (p0 == 2u ? 0x4000000ull : 0x208000ull) + 0x200000ull + 0x210000ull;
     }
@@ -15625,7 +15629,7 @@ bool LegacyWriteStoreStream(std::vector<unsigned char>& out, unsigned stream, co
     std::ostream& live = (live_os != nullptr) ? *live_os : os;
     if (with_header) LegacyWriteStreamHeader(out, stream, window, ckmode, codec);
     if ((codec.p0 == 1u || codec.p0 == 2u) && !codec.lz) { codec.lz = std::make_unique<nzr::lzpf_enc::State>(); codec.lz->Init(codec.p0 == 2u, static_cast<std::size_t>(window)); }
-    if ((codec.p0 == 3u || codec.p0 == 4u) && !codec.cd) { codec.cd = std::make_unique<nzr::lzhd_enc::State>(); codec.cd->Init(static_cast<std::uint32_t>(window), codec.p0 == 4u); }
+    if ((codec.p0 == 3u || codec.p0 == 4u) && !codec.cd) { codec.cd = std::make_unique<nzr::lzhd_enc::State>(); codec.cd->Init(static_cast<std::uint32_t>(window), codec.p0 == 4u, codec.variant, nzr::opt_enc::EngineThreads(), codec.streams); }
     if (codec.p0 == 5u && !codec.co) {
         codec.co = std::make_unique<nzr::optimum::NzOptimumLzDecoder>(static_cast<std::uint32_t>(window));
         // BEFORE EnableParser, which is what builds the finder: its tree is
@@ -16731,13 +16735,13 @@ int RunAddStoreContainer(const CliOptions& options, std::vector<EncodeSource> so
         os << "This compressor cannot yet write this input; no archive was created.\n";
         return 1;
     };
-    EncodeCodec header_codec; header_codec.p0 = p0; header_codec.co_block = co_block;
+    EncodeCodec header_codec; header_codec.p0 = p0; header_codec.variant = LzhdVariant(options.compressor); header_codec.co_block = co_block;
     header_codec.cm_a_bits = cm_a_bits; header_codec.cm_b_bits = cm_b_bits;
     PrintStoreEncodeHeader(os, options, workers, window, header_codec, archive_line_printed);
     // one codec state per worker stream (the original's workers own their windows)
     std::vector<EncodeCodec> codecs(workers);
     const std::uint64_t read_ahead = (nzr::opt_enc::EngineThreads() > 1u) ? EncodeReadBufferBytes(options) / workers : 0u;
-    for (EncodeCodec& c : codecs) { c.p0 = p0; c.co_block = co_block;
+    for (EncodeCodec& c : codecs) { c.p0 = p0; c.variant = header_codec.variant; c.streams = workers; c.co_block = co_block;
                                     c.cm_a_bits = cm_a_bits; c.cm_b_bits = cm_b_bits; c.read_ahead = read_ahead; }
     EncodeStatus status(workers);
     std::uint64_t read_ms = 0, write_ms = 0;
@@ -17037,18 +17041,6 @@ std::vector<EncodeSource> CollectEncodeSources(const CliOptions& options, std::o
     return found;
 }
 
-// Which compressors RunAdd can actually write. `s` shares the dispatch, so it
-// only falls back to the estimate for the ones that cannot encode yet.
-bool RunAddCanEncode(const CliOptions& options) {
-    switch (options.compressor) {
-        case Compressor::kNone: case Compressor::kLzpf: case Compressor::kLzpfLarge:
-        case Compressor::kLzhd: case Compressor::kLzhds: case Compressor::kOptimum1:
-        case Compressor::kOptimum2: case Compressor::kCm:
-            return true;
-        default: return false;
-    }
-}
-
 int RunAdd(const CliOptions& options, std::ostream& os) {
     const auto add_start = std::chrono::steady_clock::now();
     std::vector<EncodeSource> found = CollectEncodeSources(options, os);
@@ -17056,6 +17048,9 @@ int RunAdd(const CliOptions& options, std::ostream& os) {
     if (options.compressor == Compressor::kNone) return RunAddStoreContainer(options, std::move(found), os, add_start, 0u);
     if (options.compressor == Compressor::kLzpf) return RunAddStoreContainer(options, std::move(found), os, add_start, 1u);
     if (options.compressor == Compressor::kLzpfLarge) return RunAddStoreContainer(options, std::move(found), os, add_start, 2u);
+    // the p/P variants are -cd/-cD streams with another match finder
+    if (LzhdVariant(options.compressor) != 0)
+        return RunAddStoreContainer(options, std::move(found), os, add_start, LzhdVariantIsHds(options.compressor) ? 4u : 3u);
     if (options.compressor == Compressor::kLzhd) return RunAddStoreContainer(options, std::move(found), os, add_start, 3u);
     if (options.compressor == Compressor::kLzhds) return RunAddStoreContainer(options, std::move(found), os, add_start, 4u);
     // -co at any budget. The window and block rules were read out of
@@ -17071,156 +17066,7 @@ int RunAdd(const CliOptions& options, std::ostream& os) {
     if (options.compressor == Compressor::kOptimum2)
         return RunAddStoreContainer(options, std::move(found), os, add_start, 6u);
     // -cc: the same driver again, with the CM in the LZ slot and no BWT at all.
-    if (options.compressor == Compressor::kCm)
-        return RunAddStoreContainer(options, std::move(found), os, add_start, 7u);
-    // The p/P variants (-cdp, -cdP, -cDp, -cDP) end here: they decode, and their
-    // match finders are not ported. The decode phase's stub
-    // writer labelled raw bytes with the codec's byte, an archive the original
-    // cannot decode ("code 1024" on a -cD one); nothing is better.
-    PrintDecodeOnlyCompressor(os);
-    return 1;
-    {
-        std::vector<SourceFile> sources;
-        for (const EncodeSource& e : found) {
-            SourceFile sf;
-            sf.source_path = e.fs_path; sf.archive_name = e.archive_name; sf.size = e.size;
-            sf.permissions = e.mode; sf.mtime_unix = e.mtime;
-            if (options.checksum != ChecksumMode::kNone) ComputeFileChecksum(e.fs_path, options.checksum, &sf.checksum);
-            sources.push_back(std::move(sf));
-        }
-        std::ostringstream native_log;
-        const int native_exit = RunAddNativeLegacyStream(options, sources, native_log);
-        os << native_log.str();
-        return native_exit;
-    }
-    const bool native_legacy_stream = IsNativeLegacyCompressionAvailable(options);
-
-    std::vector<SourceFile> sources;
-    std::vector<std::string> warnings;
-    std::string error;
-
-    const bool need_checksums = (options.checksum != ChecksumMode::kNone);
-    if (!BuildSourceList(options, &sources, &warnings, &error, need_checksums)) {
-        for (const std::string& w : warnings) PrintCollectorLine(os, w);
-        if (error.rfind("Nothing to do", 0) == 0) os << error << '\n';
-        else os << "Error: " << error << '\n';
-        return 1;
-    }
-
-    for (const std::string& w : warnings) PrintCollectorLine(os, w);
-
-    if (native_legacy_stream) {
-        std::ostringstream native_log;
-        const int native_exit = RunAddNativeLegacyStream(options, sources, native_log);
-        if (native_exit == 0) {
-            os << native_log.str();
-            return 0;
-        }
-
-
-        os << native_log.str();
-        return native_exit;
-    }
-
-    if (options.compressor != Compressor::kNone) {
-        os << "Warning: compressor " << CompressorToString(options.compressor)
-           << " is not reconstructed; data will be stored without compression.\n";
-    }
-
-    const fs::path out_path = ResolveArchivePath(options);
-    std::error_code ec;
-    if (out_path.has_parent_path()) {
-        MakeDirs0700(out_path.parent_path());
-    }
-
-    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        os << "Cannot open output archive for writing: " << out_path.string() << '\n';
-        return 1;
-    }
-
-    // Header: [magic][signature][marker][fmt][flags][checksum][compressor][reserved]
-    out.write(reinterpret_cast<const char*>(kMagicPrefix.data()), static_cast<std::streamsize>(kMagicPrefix.size()));
-    out.write(kKnownSignature, static_cast<std::streamsize>(kKnownSignatureBytes));
-    out.write(kReconMarker.data(), static_cast<std::streamsize>(kReconMarker.size()));
-
-    WriteLE<std::uint8_t>(out, kReconFormatMajor);
-    WriteLE<std::uint8_t>(out, kReconFormatMinor);
-
-    std::uint8_t flags = 0;
-    if (!options.no_timestamps) {
-        flags |= kFlagHasTimestamps;
-    }
-    if (!options.no_permissions) {
-        flags |= kFlagHasPermissions;
-    }
-
-    WriteLE<std::uint8_t>(out, flags);
-    WriteLE<std::uint8_t>(out, static_cast<std::uint8_t>(options.checksum));
-    WriteLE<std::uint8_t>(out, static_cast<std::uint8_t>(options.compressor));
-    WriteLE<std::uint8_t>(out, 0);
-    WriteLE<std::uint16_t>(out, 0);
-    WriteLE<std::uint32_t>(out, static_cast<std::uint32_t>(sources.size()));
-
-    for (const SourceFile& src : sources) {
-        if (src.archive_name.size() > 0xffffu) {
-            os << "Error: file name too long for archive: " << src.archive_name << '\n';
-            return 1;
-        }
-
-        WriteLE<std::uint16_t>(out, static_cast<std::uint16_t>(src.archive_name.size()));
-        out.write(src.archive_name.data(), static_cast<std::streamsize>(src.archive_name.size()));
-
-        WriteLE<std::uint64_t>(out, src.size);
-        WriteLE<std::uint64_t>(out, src.size);
-        WriteLE<std::uint32_t>(out, src.permissions);
-        WriteLE<std::int64_t>(out, src.mtime_unix);
-        WriteLE<std::uint32_t>(out, src.checksum);
-        WriteLE<std::uint8_t>(out, 0);
-
-        static constexpr std::array<char, 7> kEntryReserved = {0, 0, 0, 0, 0, 0, 0};
-        out.write(kEntryReserved.data(), static_cast<std::streamsize>(kEntryReserved.size()));
-    }
-
-    std::vector<char> buffer(kBufferSize);
-    std::uint64_t total_bytes = 0;
-
-    for (const SourceFile& src : sources) {
-        std::ifstream input(src.source_path, std::ios::binary);
-        if (!input) {
-            os << "Error: cannot read input file: " << src.source_path.string() << '\n';
-            return 1;
-        }
-
-        while (input) {
-            input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-            const std::streamsize got = input.gcount();
-            if (got <= 0) {
-                break;
-            }
-            out.write(buffer.data(), got);
-            if (!out) {
-                os << "Error: write failure while building archive.\n";
-                return 1;
-            }
-            total_bytes += static_cast<std::uint64_t>(got);
-        }
-    }
-
-    PrintEncodeHeader(os, out_path.string(), CompressorToString(options.compressor),
-                      /*engine_bytes=*/0u, /*memory_mb=*/512u, /*read_mb=*/20u,
-                      /*write_mb=*/4u, options.verbose);
-    for (const auto& src : sources) {
-        PrintFileProgress(os, src.archive_name, "100%");
-    }
-    {
-        // Take the produced size from the stream itself and flush first: reading the
-        // path before the ofstream is closed reports 0.
-        const std::uint64_t produced = static_cast<std::uint64_t>(std::max<std::streamoff>(0, out.tellp()));
-        out.flush();
-        PrintEncodeFooter(os, total_bytes, produced, ElapsedSince(add_start), options.verbose);
-    }
-    return 0;
+    return RunAddStoreContainer(options, std::move(found), os, add_start, 7u);
 }
 
 int RunSimulate(const CliOptions& options, std::ostream& os) {
@@ -17228,37 +17074,7 @@ int RunSimulate(const CliOptions& options, std::ostream& os) {
     // per-file progress, same "Compressed N into M" footer -- so route it
     // through the same encoder rather than estimating anything. RunAdd's writer
     // swaps its sink when options.command is kSimulate.
-    if (RunAddCanEncode(options)) return RunAdd(options, os);
-    const bool native_legacy_stream = IsNativeLegacyCompressionAvailable(options);
-
-    std::vector<SourceFile> sources;
-    std::vector<std::string> warnings;
-    std::string error;
-
-    if (!BuildSourceList(options, &sources, &warnings, &error, false)) {
-        for (const std::string& w : warnings) PrintCollectorLine(os, w);
-        if (error.rfind("Nothing to do", 0) == 0) os << error << '\n';
-        else os << "Error: " << error << '\n';
-        return 1;
-    }
-
-    for (const std::string& w : warnings) PrintCollectorLine(os, w);
-
-    if (native_legacy_stream) {
-        std::ostringstream native_log;
-        const int native_exit = RunSimulateNativeLegacyStream(options, sources, native_log);
-        if (native_exit == 0) {
-            os << native_log.str();
-            return 0;
-        }
-
-
-        os << native_log.str();
-        return native_exit;
-    }
-
-    PrintDecodeOnlyCompressor(os);
-    return 1;
+    return RunAdd(options, os);
 }
 
 // The line under "Archive:" when an archive cannot be used: the original's own

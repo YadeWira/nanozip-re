@@ -52,7 +52,7 @@ PY
 
 ok=0; bad=0; fails=""
 for sh in two_3mb big_then_small small_big_small around_1mb tree; do
-  for c in cn cf cF cd cD co cO cc; do
+  for c in cn cf cF cd cD cdp cdP cDp cDP co cO cc; do
     rm -f o.nz r.nz rd.nz
     ( cd "src_$sh" && "$ORIG" a -$c -t1 -r ../o.nz . </dev/null >/dev/null 2>&1 )
     ( cd "src_$sh" && "$OURS" a -$c -t1 -r ../r.nz . </dev/null >/dev/null 2>&1 )

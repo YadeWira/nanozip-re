@@ -46,6 +46,11 @@ for m in "cn cf cF cd cD co cO cc".split():
     cases += ["a -t1 -%s z.nz empty" % m, "a -t1 -%s -p3 z.nz empty" % m, "a -t1 -%s -p2 z.nz empty e2 e3" % m,
               "a -t1 -%s -hn -p2 z.nz empty" % m, "a -t1 -%s -r z.nz solo" % m, "a -t1 -%s -p20 z.nz data.bin" % m,
               "a -t1 -%s -p3 z.nz mini" % m, "a -t1 -%s -m0 z.nz data.bin" % m, "s -t1 -%s -p2 data.bin" % m]
+for m in "cdp cdP cDp cDP".split():
+    cases += ["a -t1 -%s z.nz data.bin" % m, "s -t1 -%s data.bin" % m, "a -t1 -%s -p2 z.nz data.bin mini" % m,
+              "a -t1 -%s -p3 z.nz empty" % m, "a -t1 -%s -m0 z.nz data.bin" % m]
+    # the memory figure follows -t; the archive's record order too (quirk 14), so only `s` here
+    cases += ["s -t%d -%s data.bin" % (t, m) for t in (2, 3, 4, 8, 16, 40)]
 for t, b, m in itertools.product(("-t1", "-t2"), ("-br10m", "-bw3m", "-br10m -bw3m", "-br300k", "-bw300k",
                                  "-bw600k -v", "-br3m -p3 -v", "-br1m -p4 -v", "-v"), ("cf", "cO")):
     cases.append("a %s %s -%s z.nz mini" % (t, b, m))

@@ -61,7 +61,7 @@ entries_of() { "$OURS" l "$1" </dev/null 2>/dev/null | tr '\r\b' '\n\n' | grep -
 
 # ---------------------------------------------------------------- A: silent
 shapes=( "dir|-r x.nz in" "p3|-p3 -r x.nz in" "twice|x.nz in/text.txt in/text.txt" "hn|-hn -r x.nz in" "excl|-xin/* -r x.nz in" "excl-p2|-p2 -xin/* -r x.nz in" "empty-p3|-p3 -r x.nz in_e" )
-for c in cn cf cF cd cD co cO cc; do
+for c in cn cf cF cd cD cdp cdP cDp cDP co cO cc; do
     for sh in "${shapes[@]}"; do
         tag=${sh%%|*}; args=${sh#*|}
         rm -rf A B; mkdir A B
@@ -103,7 +103,7 @@ caught() {   # codec, fault, extra switches
     elif [ $rc -ne 0 ] || [ $strict -ne 1 ]; then bad "B -$c $f: exit $rc (want 0), strict $strict (want 1)"
     else ok; fi
 }
-for c in cn cf cF cd cD co cO cc; do
+for c in cn cf cF cd cD cdp cdP cDp cDP co cO cc; do
     for f in flip trunc name; do caught $c $f; done
 done
 for c in co cO cc; do caught $c hdr -p3; done
