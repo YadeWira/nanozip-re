@@ -1764,11 +1764,13 @@ static void LmsRun(LmsStage& s, std::int32_t x) {
         LmsRing(s, s.ptr)     = static_cast<std::int16_t>(x);
         LmsRing(s, s.ptr + 8) = sgn;
     }
-    std::int32_t acc = 0;
+    // Four products of 16-bit values can pass 2^31 on corrupt input; the original's
+    // sum wraps, so the sum is unsigned here (each product fits a signed int).
+    std::uint32_t acc = 0;
     for (int k = 0; k < 4; ++k)
-        acc += static_cast<std::int32_t>(s.coeffs[k]) *
-               static_cast<std::int32_t>(LmsRing(s, s.ptr + k * 2));
-    s.dot = acc;
+        acc += static_cast<std::uint32_t>(static_cast<std::int32_t>(s.coeffs[k]) *
+                                          static_cast<std::int32_t>(LmsRing(s, s.ptr + k * 2)));
+    s.dot = static_cast<std::int32_t>(acc);
 }
 
 // FUN_080be820: sign-sign coefficient adaptation driven by `driver`'s sign.
@@ -1788,7 +1790,8 @@ static void LmsAdapt(LmsStage& s, std::int32_t driver) {
 // FUN_080beaa0: run stage 2 on x, then predict = (dot2 + dot1) >> shift.
 static std::int32_t LmsPredict(LmsObject& o, std::int32_t x) {
     LmsRun(o.st[1], x);
-    std::int32_t pr = o.st[1].dot + o.st[0].dot;
+    const std::int32_t pr = static_cast<std::int32_t>(   // 32-bit wrap, as above
+        static_cast<std::uint32_t>(o.st[1].dot) + static_cast<std::uint32_t>(o.st[0].dot));
     return pr >> (o.shift & 0x1f);
 }
 

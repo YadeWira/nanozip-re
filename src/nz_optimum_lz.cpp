@@ -442,7 +442,9 @@ bool NzOptimumLzDecoder::RunBlock(IO& io, const OptimumDecision* dec, std::size_
             }
         }
 
-        std::int32_t dot = stB * w1 + stC * w2 + stA * w0 + w3 * stD;
+        // Unsigned: corrupt input drives the weights far enough for the sum to wrap.
+        const auto mul = [](std::int32_t a, std::int32_t b) { return static_cast<std::uint32_t>(a) * static_cast<std::uint32_t>(b); };
+        std::int32_t dot = static_cast<std::int32_t>(mul(stB, w1) + mul(stC, w2) + mul(stA, w0) + mul(w3, stD));
         std::int32_t p_s = (dot >> 16) + 0x800;
         std::uint32_t p = (p_s < 0) ? 0u : static_cast<std::uint32_t>(p_s);
         // real: `p = ((-(uint)(p<0xfff) & (p-0xfff)) + 0xfff) * 0xb` -- this is

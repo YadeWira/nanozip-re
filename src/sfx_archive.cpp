@@ -4020,7 +4020,8 @@ bool ParseLegacyParallelStreams(
             if (cut_rec) st.cut = true;
         }
         if (NZ_ENV("NZ_TRACE_PARSTREAM"))
-            std::fprintf(stderr, "[PAR] rec sid=%u ct=%u csz=%zu at %zu\n", sid, ct, csz, p);
+            std::fprintf(stderr, "[PAR] rec sid=%u ct=%u csz=%llu at %llu\n", sid, ct,
+                         static_cast<unsigned long long>(csz), static_cast<unsigned long long>(p));
         p += csz;
     }
     if (NZ_ENV("NZ_TRACE_PARSTREAM")) {
@@ -5295,6 +5296,15 @@ bool DecodeLzpfMember(
     // as the ONLY candidate against the 60-file real corpus, the synthetic suite
     // and the multi-file suite, all unchanged.
     std::vector<std::size_t> cap_candidates;
+    // A damaged file table can declare any size: a 687 KB archive that claimed
+    // 19 GB had that much reserved and zeroed here, once per candidate (22 GB
+    // resident and over a minute, where the original is done in a moment). When
+    // the claim is far beyond what the input suggests, the output buffer grows
+    // with what is really decoded and only the derived capacity is tried. An
+    // intact archive that compresses this well still decodes, by the same rule.
+    const bool grow_output = stream_out == nullptr && direct_out == nullptr &&
+        total > std::max<std::uint64_t>(std::uint64_t{256} << 20,
+                                        static_cast<std::uint64_t>(in_end - first_block_pos) * 64u);
     {
         const unsigned xp1 = static_cast<unsigned>(method_p1) + 1u;
         unsigned mant = xp1 & 0x0fu;
@@ -5307,7 +5317,7 @@ bool DecodeLzpfMember(
         // which is exactly where they were safe before.
         // Not during the self-check: the original's reader has no such guesses,
         // so an archive only they could read is not one it can read.
-        if (!derived_cap_only && !nzr::selfcheck::Recorder::Get().Strict()) {
+        if (!derived_cap_only && !grow_output && !nzr::selfcheck::Recorder::Get().Strict()) {
             const std::size_t t = static_cast<std::size_t>(total);
             const std::size_t u64 = t / 0x10000u;
             const std::size_t u128 = t / 0x20000u;
@@ -5350,9 +5360,14 @@ bool DecodeLzpfMember(
         static constexpr std::uint64_t kLzpfRecordOut = 0x100000u;
         std::uint64_t rec_out_start = 0;
         ArcPos stream_data_end = first_block_pos + first_stream_len;
-        std::vector<std::uint8_t> window_alloc(
-            window_left_pad + window_capacity + window_tail_slack, 0);
-        std::uint8_t* const window = window_alloc.data() + window_left_pad;
+        // One flipped bit in the codec record turns a 256 KB window into 32 GB, and a
+        // zero-filled vector made all of it resident for a 300 KB archive. A big
+        // window comes zeroed from the system instead, and only what is used counts.
+        const std::size_t window_bytes = window_left_pad + window_capacity + window_tail_slack;
+        const bool window_lazy = window_capacity > (std::size_t{256} << 20);
+        std::vector<std::uint8_t> window_filled(window_lazy ? std::size_t{0} : window_bytes, 0);
+        nz::CallocVec window_calloc(window_lazy ? window_bytes : std::size_t{0});
+        std::uint8_t* const window = (window_lazy ? window_calloc.data() : window_filled.data()) + window_left_pad;
         // Rolling output: `decoded_store` holds [decoded_base, total_written) and
         // is handed over and reset whenever the next block would not fit.
         const bool rolling = (stream_out != nullptr);
@@ -5361,7 +5376,7 @@ bool DecodeLzpfMember(
         std::vector<unsigned char> decoded_store;
         std::uint64_t decoded_base = 0;
         unsigned char* decoded = direct_out;
-        if (rolling) {
+        if (rolling || grow_output) {
             decoded_store.assign(kLzpfRollUnit, 0);
             decoded = decoded_store.data();
         } else if (decoded == nullptr) {
@@ -5375,9 +5390,9 @@ bool DecodeLzpfMember(
         // in the buffer first. A block larger than the unit grows it; the buffer
         // never shrinks, so it settles at the largest block of the stream.
         const auto roll_room = [&](std::size_t need) {
-            if (!rolling) return;
+            if (!rolling && !grow_output) return;
             if (total_written - decoded_base + need <= decoded_store.size()) return;
-            if (stream_members) {
+            if (stream_members || grow_output) {
                 // A member goes out whole: grow, keeping what it holds so far.
                 const std::size_t used = static_cast<std::size_t>(total_written - decoded_base);
                 decoded_store.resize(std::max(decoded_store.size() * 2u, used + need));
@@ -5802,6 +5817,7 @@ bool DecodeLzpfMember(
                     (unsigned long long)total,
                     (decode_ok && total_written == total) ? (int)run_verify() : -1);
         }
+        if (grow_output) decoded_store.resize(static_cast<std::size_t>(total_written));   // drop the slack
         const bool this_is_first = first_candidate;
         if (first_candidate) {
             first_candidate = false;
@@ -7924,6 +7940,7 @@ bool TryParseLegacyCnArchive(
                                     sub.legacy_method = method;
                                     sub.legacy_method_p0 = method_p0;
                                     sub.legacy_method_p1 = method_p1;
+                                    sub.legacy_method_p2 = method_p2;
                                     sub.cm_a_bits = cm_a_bits;
                                     sub.cm_b_bits = cm_b_bits;
                                     sub.cm_window_size = cm_window_size;
@@ -8208,6 +8225,7 @@ bool TryParseLegacyCnArchive(
                             sub.legacy_method = method;
                             sub.legacy_method_p0 = method_p0;
                             sub.legacy_method_p1 = method_p1;
+                            sub.legacy_method_p2 = method_p2;
                             sub.cm_a_bits = cm_a_bits;
                             sub.cm_b_bits = cm_b_bits;
                             sub.cm_window_size = cm_window_size;
@@ -9676,6 +9694,22 @@ static void ConfigureCmSideModels(nzr::audio::NzAudioPred& aud, nzr::audio::NzIm
     img.Configure(0x0fu, 32u, 48u, false);
 }
 
+// The most any stage of a -cc block of this archive can yield. Both the 32-bit size
+// in a block header and the filters' expansion loops were only held against the
+// declared total, and a damaged file table can declare any total: one flipped
+// table made a 490 KB archive retry its param2 expansion up to a zero-filled
+// 4.3 GB. The codec record gives the block size (its third byte, 1 MB in
+// everything the original writes); four times that plus 1 MB leaves the stages
+// far more room than they use. An archive without that byte has no limit here.
+static std::uint64_t CmBlockOutLimit(const LegacyCnContext& legacy) {
+    if (legacy.legacy_method_p2 == 0u) return std::numeric_limits<std::uint32_t>::max();
+    const unsigned xp = static_cast<unsigned>(legacy.legacy_method_p2) + 1u;
+    std::uint64_t mant = xp & 0x0fu;
+    const unsigned exp_bits = xp >> 4u;
+    if (exp_bits != 0u) mant = (mant + 16u) << (exp_bits - 1u);
+    return (mant << 16u) * 4u + (std::uint64_t{1} << 20);
+}
+
 // One type-0 data record of a -cc stream, [pos, stream_end) of `raw`, decoded with
 // the stream's persistent state. TryDecodeLegacyCm walks the records through it;
 // the self-check that runs while `a` compresses feeds it each record as written.
@@ -9726,7 +9760,8 @@ static bool DecodeLegacyCmChunk(const LegacyCnContext& legacy, OptimumOut* out_d
                 fprintf(stderr, "[TDCC] block payload_size=%u decr_param=%u mode2_type=%u out_size=%u pos=%zu stream_end=%zu\n",
                         payload_size, decr_param, mode2_type, alt_out_size, pos, stream_end);
             }
-            if (alt_out_size > OptimumRemainingOut(legacy.total_data_size, out_data->size())) { ok = false; break; }
+            if (alt_out_size > OptimumRemainingOut(legacy.total_data_size, out_data->size()) ||
+                alt_out_size > CmBlockOutLimit(legacy)) { ok = false; break; }
 
             if (decr_param == 2u) {
                 if (alt_out_size == 0u) continue;
@@ -9943,6 +9978,7 @@ static bool DecodeLegacyCmChunk(const LegacyCnContext& legacy, OptimumOut* out_d
             stgmark("payload", payload, payload_size);
         } else {
             if (decr_param == 1u) NzCmReset(cm);
+            if (out_size > CmBlockOutLimit(legacy)) { ok = false; break; }
             work.resize(out_size);
             NzCmDecode(cm, payload, payload_size, work.data(), out_size);
             cur_size = out_size;
@@ -9966,7 +10002,8 @@ static bool DecodeLegacyCmChunk(const LegacyCnContext& legacy, OptimumOut* out_d
         }
 
         const std::uint64_t prev_size = out_data->size();
-        const std::uint32_t remaining = OptimumRemainingOut(legacy.total_data_size, prev_size);
+        const std::uint32_t remaining = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            OptimumRemainingOut(legacy.total_data_size, prev_size), CmBlockOutLimit(legacy)));
 
         nz_trace::Construct("cc_block decr=%u param6=%u p2=%u p1=%u tt=0x%02x in=%u out=%u", decr_param, param6, param2_flag, param1_flag, tt_enabled ? tt_flags : 0u, payload_size, cur_size);
         if (NZ_ENV("NZOPT_TRACE_TDO")) {
