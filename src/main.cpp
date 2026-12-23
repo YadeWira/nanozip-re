@@ -68,6 +68,7 @@ int main(int argc, char** argv) {
     nz::recon::SetDecodeThreads(options.threads);
     // Measured: the deprecated switch is reported first, then the run goes on.
     if (options.deprecated_forcemem) std::cout << "Warning: Ignoring deprecated option -forcemem.\n";
+    nz::recon::CheckOptionsAndWarn(&options, std::cout);
     int rc = 0;
     try {
     switch (options.command) {

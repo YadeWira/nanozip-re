@@ -12036,6 +12036,10 @@ std::string FormatCompressorLine(const LegacyCnContext& ctx, std::size_t k, bool
     return line;
 }
 
+void PrintDecodeOnlyCompressor(std::ostream& os) {
+    os << "nanozip-re: -cdp, -cdP, -cDp and -cDP archives can be read but not written yet; use -cd or -cD.\n";
+}
+
 void PrintDecodeHeader(std::ostream& os, const LegacyCnContext& ctx, const CliOptions& options, bool test_mode) {
     const bool verbose = options.verbose;
     os << "Archive: " << ctx.archive_path << '\n';
@@ -12046,10 +12050,12 @@ void PrintDecodeHeader(std::ostream& os, const LegacyCnContext& ctx, const CliOp
     if (options.threads > 0u && options.threads < threads) threads = options.threads;
     os << "Threads: " << threads;
     const auto mb = [](std::uint64_t b) { return (b + 512u * 1024u) >> 20; };
-    if (options.read_buffer_bytes && options.write_buffer_bytes)
+    // (a figure that rounds to 0 MB is not shown)
+    const bool shows_r = mb(options.read_buffer_bytes) != 0u, shows_w = mb(options.write_buffer_bytes) != 0u;
+    if (shows_r && shows_w)
         os << ", IO-buffers: " << mb(options.read_buffer_bytes) << '+' << mb(options.write_buffer_bytes) << " MB";
-    else if (options.read_buffer_bytes)  os << ", IO-read-buffer: " << mb(options.read_buffer_bytes) << " MB";
-    else if (options.write_buffer_bytes) os << ", IO-write-buffer: " << mb(options.write_buffer_bytes) << " MB";
+    else if (shows_r) os << ", IO-read-buffer: " << mb(options.read_buffer_bytes) << " MB";
+    else if (shows_w) os << ", IO-write-buffer: " << mb(options.write_buffer_bytes) << " MB";
     os << '\n';
     // Rounding is the original's ((bytes >> 19) + 1) >> 1. Under -v it appends its
     // IO buffer split: no read-ahead, a 1 MB write-behind for `t`, 4 MB for `x`.
@@ -15464,7 +15470,8 @@ void PrintStoreEncodeHeader(std::ostream& os, const CliOptions& options, unsigne
     const unsigned host = HostThreadCount();
     unsigned threads = host;
     if (options.threads > 0u && options.threads < host) threads = options.threads;
-    const auto mb = [](std::uint64_t b) { return ((b >> 19u) + 1u) >> 1u; };
+    // (printed as 32 bits, like the original: -m9999999g is 1650064384 MB)
+    const auto mb = [](std::uint64_t b) { return static_cast<std::uint32_t>(((b >> 19u) + 1u) >> 1u); };
     // The automatic read-ahead is keyed on the CODEC and on nothing else: the
     // same figure across -m4m..-m4g, across input sizes, and for every parallel
     // variant. The write-behind is always 1 MB. Measured on all eight
@@ -15491,18 +15498,19 @@ void PrintStoreEncodeHeader(std::ostream& os, const CliOptions& options, unsigne
     // -br/-bw override them, and an explicit `-br0` means NO read buffer, which
     // changes the line's shape rather than its numbers (measured:
     // `IO-write-buffer: 1 MB`).
+    // At one thread the automatic figures are 0 and only -br/-bw set one.
     const std::uint64_t rbuf = options.read_buffer_set ? options.read_buffer_bytes
-                                                       : (auto_read_mb(options.compressor) << 20u);
+                               : threads > 1u          ? (auto_read_mb(options.compressor) << 20u) : 0u;
     const std::uint64_t wbuf = options.write_buffer_set ? options.write_buffer_bytes
-                                                        : (auto_write_mb(options.compressor) << 20u);
-    if (workers > threads) os << "Warning: number of compressors set is higher than the number of threads!\n";
+                               : threads > 1u           ? (auto_write_mb(options.compressor) << 20u) : 0u;
     if (!archive_line_printed) os << "Archive: " << options.archive_path << '\n';
-    os << "Threads: " << threads << ", memory: " << mb(options.memory_bytes) << " MB";   // the -m budget, half-up MB (-m256k prints 0)
-    if (threads > 1u) {
-        if (rbuf && wbuf)   os << ", IO-buffers: " << mb(rbuf) << '+' << mb(wbuf) << " MB";
-        else if (rbuf)      os << ", IO-read-buffer: " << mb(rbuf) << " MB";
-        else if (wbuf)      os << ", IO-write-buffer: " << mb(wbuf) << " MB";
-    }
+    os << "Threads: " << threads;
+    // the -m budget, half-up MB (-m256k prints 0); -m0 prints no figure at all
+    if (options.memory_bytes != 0u) os << ", memory: " << mb(options.memory_bytes) << " MB";
+    // a figure that rounds to 0 MB counts as none (measured: -br300k, -bw300k)
+    if (mb(rbuf) && mb(wbuf)) os << ", IO-buffers: " << mb(rbuf) << '+' << mb(wbuf) << " MB";
+    else if (mb(rbuf))        os << ", IO-read-buffer: " << mb(rbuf) << " MB";
+    else if (mb(wbuf))        os << ", IO-write-buffer: " << mb(wbuf) << " MB";
     // A budget above the free memory the banner shows ends the line with a
     // warning, in `a` and `s` alike (measured: -m8937m with 8877 MB free warns,
     // -m8817m does not; `Threads: 16, memory: 61440 MB, IO-buffers: 20+4 MB -
@@ -15513,11 +15521,11 @@ void PrintStoreEncodeHeader(std::ostream& os, const CliOptions& options, unsigne
             os << " - Warning: only " << free_mb << " MB free!";
     }
     os << '\n';
-    if (options.verbose) os << "Setting up IO write buffer: " << (threads > 1u ? mb(wbuf) : 0u) << " MB\n";
+    if (options.verbose) os << "Setting up IO write buffer: " << mb(wbuf) << " MB\n";
     for (unsigned k = 0; k < workers; ++k) {
         ClearStatusLine(os);
         os << "Compressor #" << k << ": " << codec.Label() << " [" << mb(codec.MemoryBytes(window, threads)) << " MB]";
-        if (options.verbose && threads > 1u) os << " IO-buffer: " << mb(rbuf / workers) << " MB.";
+        if (options.verbose && mb(rbuf / workers)) os << " IO-buffer: " << mb(rbuf / workers) << " MB.";
         os << '\n';
     }
 }
@@ -15998,6 +16006,12 @@ bool LegacyWriteStoreStream(std::vector<unsigned char>& out, unsigned stream, co
         if (!run_optimum(payload, nullptr, 0u, true)) return false;
         flush_pending_meta();
         out.insert(out.end(), payload.begin(), payload.end());
+        // Only zero-length files: an empty DATA record closes the stream, as the
+        // other codecs' streams have it.
+        if (total == 0u && payload.empty() && !pieces.empty()) {
+            std::vector<unsigned char> hdr; WriteLegacyRecordHeader(&hdr, 0u, stream, 0u);
+            out.insert(out.end(), hdr.begin(), hdr.end());
+        }
     }
     if (chunked && cur_met < met.size()) {
         // the entries left are zero-length (or ghosts) after a boundary stop: the
@@ -17059,10 +17073,11 @@ int RunAdd(const CliOptions& options, std::ostream& os) {
     // -cc: the same driver again, with the CM in the LZ slot and no BWT at all.
     if (options.compressor == Compressor::kCm)
         return RunAddStoreContainer(options, std::move(found), os, add_start, 7u);
-    // Nothing left that can reach here today; kept for a compressor added later. The decode phase's stub
+    // The p/P variants (-cdp, -cdP, -cDp, -cDP) end here: they decode, and their
+    // match finders are not ported. The decode phase's stub
     // writer labelled raw bytes with the codec's byte, an archive the original
     // cannot decode ("code 1024" on a -cD one); nothing is better.
-    os << "nanozip-re: this compressor is not implemented yet (decode only); use -cn, -cf, -cF, -cd, -co or -cO.\n";
+    PrintDecodeOnlyCompressor(os);
     return 1;
     {
         std::vector<SourceFile> sources;
@@ -17242,26 +17257,8 @@ int RunSimulate(const CliOptions& options, std::ostream& os) {
         return native_exit;
     }
 
-    std::uint64_t total_input = 0;
-    std::uint64_t estimated_overhead = 2 + kKnownSignatureBytes + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 4;
-
-    for (const SourceFile& src : sources) {
-        total_input += src.size;
-        estimated_overhead += 2 + static_cast<std::uint64_t>(src.archive_name.size()) + 8 + 8 + 4 + 8 + 4 + 1 + 7;
-        if (options.verbose) {
-            os << "simulate " << src.archive_name << " (" << src.size << " bytes)\n";
-        }
-    }
-
-    os << "Simulation mode (no output written)\n";
-    os << "Compressor: " << CompressorToString(options.compressor) << '\n';
-    if (options.compressor != Compressor::kNone) {
-        os << "Note: compression engines are not fully reconstructed; ratio estimate uses store-mode baseline.\n";
-    }
-    os << "Files    : " << sources.size() << '\n';
-    os << "Input    : " << total_input << " bytes\n";
-    os << "Estimate : " << (total_input + estimated_overhead) << " bytes\n";
-    return 0;
+    PrintDecodeOnlyCompressor(os);
+    return 1;
 }
 
 // The line under "Archive:" when an archive cannot be used: the original's own

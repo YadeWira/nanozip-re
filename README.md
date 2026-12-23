@@ -23,7 +23,7 @@ The rule that follows is **fidelity first**. Format and output bytes are identic
 messages and switches are identical except where timing makes them unobservable; behaviour is
 identical *including the alpha's defects*, so the two binaries can be compared on equal terms and
 every difference is a bug on this side. The defects are catalogued in
-[docs/ORIGINAL_QUIRKS.md](docs/ORIGINAL_QUIRKS.md) (79 numbered items), and the maintainer's decision
+[docs/ORIGINAL_QUIRKS.md](docs/ORIGINAL_QUIRKS.md) (85 numbered items), and the maintainer's decision
 (2026-09-24) is that all of them are reproduced; fixes belong to a future separate project. The decode
 phase closed with v0.9.9-pre and the encoder has written all eight methods since v0.15.0-pre; every
 release before 1.0.0 is a pre-release. The only escape hatches are environment
@@ -54,6 +54,7 @@ its own `a` on the same inputs with the same switches (`-t1`) is the reference, 
 | Damaged and truncated archives, 8 codecs (`tests/parity/`) | 48 damaged variants of the fixtures the harness builds (`make_fixtures.sh`): 48/48 identical file sets, report lines identical in `x` 35/48, `l` 48/48, `t` 35/48 (2026-10-01; v0.17.5-pre 47, 34, 47, 34); on the release package's fixtures v0.14.2-pre gave 42/48 and `x` 38/48, and `-cf`/`-cF` gave 9/12 identical file sets there on 2026-09-22, before 5be60d5 moved their single containers to the streaming path; file filters on a damaged archive 8/8 (`filter_checksum.sh`); 122/152 identical reports over 19 cut points (2026-10-01; 105 in v0.17.5-pre: a stored `-cn` archive cut inside its data now extracts as the original's does), ours stable run to run, the original's not on two cut `-cd` archives; damaged parallel containers, five `-p4` fixtures × seven damages: 34/35 extract the original's tree, reports identical in v0.16.0-pre, v0.17.0-pre and v0.17.1-pre (2026-09-23). The rest include the original's crashes, uninitialised memory and garbage decodes ([quirks 26, 27, 47, 51](docs/ORIGINAL_QUIRKS.md)) |
 | Writing the files (`tests/parity/sink_files.sh`): many files, name collisions, empty entries, a full disk; 4 codecs, single and `-p4` | 28/28 identical (2026-09-23); a 3000-file archive extracts whole on Windows 10. `-forceout` over a parallel container still differs; there the original's own result varies run to run |
 | Fuzzing on damaged archives, 64- and 32-bit builds, each case in a sandbox | about 13 000 inputs under ASan + UBSan and 304 under ThreadSanitizer: no invalid memory access and no data race. The campaign found two signed overflows and three ways for a forged size to claim gigabytes, all fixed; on the fixed code 1064 inputs under ASan + UBSan, 96 under ThreadSanitizer and 565 forged tables and windows gave no finding, with a peak of 487 MiB (2026-12-23) |
+| Switch values at and past their limits, and archives of only empty files (`tests/parity/option_matrix.py`): exit status, console and files | 149/149 (v0.18.9-pre: 78/149) (2026-12-23) |
 | Console (`tests/parity/`) | 35-case CLI matrix: two known differences, `argv[0]` in the usage line and a progress interleaving (v0.15.1-pre); `a` and `s` at four budgets × three codecs identical (v0.15.0-pre); banner core count and `Threads:` identical (v0.15.3-pre) |
 
 ### Encode
@@ -127,6 +128,11 @@ tables: [Performance](https://github.com/YadeWira/nanozip-re/wiki/Performance). 
 
 ### Known limits
 
+- **Four of the twelve `-c` choices only decode.** `-cdp`, `-cdP`, `-cDp` and `-cDP` (the "parallel" variants of
+  `-cd` and `-cD`) are read, listed and tested, but `a`, `s` and `w32c` refuse them with one line and write
+  nothing: they use other match finders, which are not ported. Use `-cd` or `-cD`.
+- **A damaged archive whose first block does not decode**, of a single file: the original leaves an empty file
+  behind (over an existing one too); this port leaves nothing.
 - **A few `-co`/`-cO` archives are not the original's bytes**; the ones checked round-trip, through the
   original too. At `-t1`, of the files measured on 2026-12-23, one is left: `i19_lighthouse_rgb48.ppm`,
   under both. The other cases listed here before (`150_menu.tbk_`, `089_SERVICES.PLA_`,
@@ -244,7 +250,7 @@ nz-re l archive.nz               # list
 nz-re t archive.nz               # test: decode and verify, write nothing
 nz-re x -y -oout/ archive.nz     # into a directory; -sp strips paths; -x<glob> excludes
 nz-re a archive.nz files...      # compress with the default compressor, -co (nz_optimum1)
-nz-re a -cd -r archive.nz dir    # choose one of -cn -cf -cF -cd -cD -co -cO -cc; -r recurses
+nz-re a -cd -r archive.nz dir    # choose one of -cn -cf -cF -cd -cD -co -cO -cc; -r recurses (-cdp -cdP -cDp -cDP: read only)
 nz-re a -cO -m1.2g archive.nz f  # -m: memory budget (default 512m)
 nz-re s -cc files...             # simulate: compress and report the size, write nothing
 nz-re w32c archive files...      # self-extractor archive.exe: nz_w32c.sfx + the archive

@@ -153,6 +153,13 @@ CliOptions ParseCli(int argc, char** argv) {
         const auto is_digits = [](const std::string& v) {
             return std::all_of(v.begin(), v.end(), [](unsigned char ch) { return std::isdigit(ch) != 0; });
         };
+        // Decimal digits, wrapping at 64 bits as the original does (std::stoull
+        // threw out of main on twenty digits).
+        const auto wrap_u64 = [](const std::string& v) {
+            std::uint64_t n = 0;
+            for (const char ch : v) n = n * 10u + static_cast<std::uint64_t>(ch - '0');
+            return n;
+        };
         // <n>[k,m,g] with an optional decimal part ("-m1.5g" is accepted).
         const auto parse_size = [&](const std::string& v, std::uint64_t* out_bytes) {
             if (v.empty()) { *out_bytes = 0; return true; }
@@ -167,9 +174,8 @@ CliOptions ParseCli(int argc, char** argv) {
             const std::string ip = (dot == std::string::npos) ? num : num.substr(0, dot);
             const std::string fp = (dot == std::string::npos) ? "" : num.substr(dot + 1);
             if (!is_digits(ip) || !is_digits(fp) || (ip.empty() && fp.empty())) return false;
-            double val = ip.empty() ? 0.0 : static_cast<double>(std::stoull(ip));
-            if (!fp.empty()) val += std::stod("0." + fp);
-            *out_bytes = static_cast<std::uint64_t>(val * static_cast<double>(unit));
+            *out_bytes = wrap_u64(ip) * unit;
+            if (!fp.empty()) *out_bytes += static_cast<std::uint64_t>(std::stod("0." + fp) * static_cast<double>(unit));
             return true;
         };
         bool ok = true;
@@ -209,17 +215,21 @@ CliOptions ParseCli(int argc, char** argv) {
             if (sw.size() < 2u) ok = false; else out.exclude_patterns.push_back(sw.substr(1));
         } else if (sw.compare(0, 2, "br") == 0) {
             ok = parse_size(sw.substr(2), &out.read_buffer_bytes);
-            if (ok) out.read_buffer_set = true;
+            if (ok) { out.read_buffer_set = true; out.read_buffer_bytes &= 0xffffffffull; }   // 32 bits (measured: -br5g is 1024 MB)
         } else if (sw.compare(0, 2, "bw") == 0) {
             ok = parse_size(sw.substr(2), &out.write_buffer_bytes);
-            if (ok) out.write_buffer_set = true;
+            if (ok) { out.write_buffer_set = true; out.write_buffer_bytes &= 0xffffffffull; }
         } else if (sw[0] == 't') {
             const std::string v = sw.substr(1);
             if (!is_digits(v)) ok = false;
-            else out.threads = v.empty() ? 0u : static_cast<unsigned>(std::stoul(v));
+            else out.threads = static_cast<unsigned>(wrap_u64(v));
         } else if (sw[0] == 'p') {
             ok = is_digits(sw.substr(1));
-            if (ok && sw.size() > 1u) out.workers = static_cast<unsigned>(std::stoul(sw.substr(1)));
+            if (ok && sw.size() > 1u) {
+                const std::uint64_t n = wrap_u64(sw.substr(1));
+                out.workers = static_cast<unsigned>(n);
+                out.workers_over_limit = n > 16u;   // 64-bit test, 32-bit report: "Forced: -p1 => -p16" for 2^32 + 1
+            }
         } else if (sw[0] == 'm') {
             ok = parse_size(sw.substr(1), &out.memory_bytes);
         } else ok = false;
@@ -446,6 +456,33 @@ unsigned SmtRatio() {
 }
 
 }  // namespace
+
+void CheckOptionsAndWarn(CliOptions* options, std::ostream& os) {
+    // Measured, in this order: the cap on the compressor count, the p/P variants
+    // with more than one compressor, more compressors than threads (all three on
+    // l, t and x too), and ten or more input names (a, s and w32c).
+    constexpr unsigned kMaxCompressors = 16u;
+    if (options->workers_over_limit) {
+        os << "Warning: unusual number of compressors set!\n"
+           << "Forced: -p" << options->workers << " => -p" << kMaxCompressors << '\n';
+        options->workers = kMaxCompressors;
+    }
+    if (options->workers > 1u) {
+        const Compressor c = options->compressor;
+        if (c == Compressor::kLzhdParallel || c == Compressor::kLzhdParallelExtra ||
+            c == Compressor::kLzhdsParallel || c == Compressor::kLzhdsParallelExtra)
+            os << "Warning: running multiple parallel compressors simultaneously is inefficient!\n";
+        unsigned threads = HostThreadCount();
+        if (options->threads > 0u && options->threads < threads) threads = options->threads;
+        if (options->workers > threads)
+            os << "Warning: number of compressors set is higher than the number of threads!\n";
+    }
+    const bool writes = options->command == Command::kAdd || options->command == Command::kSimulate ||
+                        options->command == Command::kW32c;
+    if (writes && options->positional.size() >= 10u)
+        os << "Warning: many files passed as arguments. Did you use /dir/*?\n"
+              "Prefer '/dir/*' instead, otherwise this may be very slow.\n";
+}
 
 unsigned HostThreadCount() {
 #if defined(_WIN32)

@@ -70,6 +70,7 @@ struct CliOptions {
     unsigned sort_mode = 1;
     // -p<n>: worker streams (0 = the original's automatic choice).
     unsigned workers = 0;
+    bool workers_over_limit = false;   // -pN above 16: CheckOptionsAndWarn caps it
 
     std::string output_path;
     std::vector<std::string> exclude_patterns;
@@ -130,6 +131,9 @@ std::uint64_t HostAvailableMemoryMB();
 // The thread count the original reports (and the `#N` in the host line): the number
 // of logical CPUs, capped at 32 the way a 32-bit process's affinity mask caps it.
 unsigned HostThreadCount();
+// The original's warnings about the options, for every command that takes an
+// archive, before anything else is printed; caps -pN at 16 as it does.
+void CheckOptionsAndWarn(CliOptions* options, std::ostream& os);
 void PrintUsage(const char* program_name, std::ostream& os);
 void PrintAdvancedHelp(std::ostream& os);
 
