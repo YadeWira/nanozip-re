@@ -25,8 +25,8 @@ identical *including the alpha's defects*, so the two binaries can be compared o
 every difference is a bug on this side. The defects are catalogued in
 [docs/ORIGINAL_QUIRKS.md](docs/ORIGINAL_QUIRKS.md) (79 numbered items), and the maintainer's decision
 (2026-09-24) is that all of them are reproduced; fixes belong to a future separate project. The decode
-phase closed with v0.9.9-pre;
-every release stays a pre-release until the encoder is complete too. Meanwhile the only escape hatches are environment
+phase closed with v0.9.9-pre and the encoder has written all eight methods since v0.15.0-pre; every
+release before 1.0.0 is a pre-release. The only escape hatches are environment
 variables (`NZ_SAFE=1`, `NZ_STRICT_EXIT=1`), never new switches. Three harmful defects are the permanent exceptions: the extractor never writes
 outside the directory it extracts into (the original follows `../` in a stored name, quirk 29), an
 archive of only empty files extracts instead of crashing (quirk 28), and the overwrite question
@@ -53,7 +53,7 @@ its own `a` on the same inputs with the same switches (`-t1`) is the reference, 
 | Archives made by the **Windows** original, 8 codecs (`tests/windows_original.sh` through wine, `tests/parity/windows_vm_check.ps1` on Windows 10) | 24/24 through wine; on Windows 47/48 identical, one progress-tick difference, file attributes included (2026-09-04) |
 | Damaged and truncated archives, 8 codecs (`tests/parity/`) | 48 damaged variants of the fixtures the harness builds (`make_fixtures.sh`): 48/48 identical file sets, report lines identical in `x` 35/48, `l` 48/48, `t` 35/48 (2026-10-01; v0.17.5-pre 47, 34, 47, 34); on the release package's fixtures v0.14.2-pre gave 42/48 and `x` 38/48, and `-cf`/`-cF` gave 9/12 identical file sets there on 2026-09-22, before 5be60d5 moved their single containers to the streaming path; file filters on a damaged archive 8/8 (`filter_checksum.sh`); 122/152 identical reports over 19 cut points (2026-10-01; 105 in v0.17.5-pre: a stored `-cn` archive cut inside its data now extracts as the original's does), ours stable run to run, the original's not on two cut `-cd` archives; damaged parallel containers, five `-p4` fixtures × seven damages: 34/35 extract the original's tree, reports identical in v0.16.0-pre, v0.17.0-pre and v0.17.1-pre (2026-09-23). The rest include the original's crashes, uninitialised memory and garbage decodes ([quirks 26, 27, 47, 51](docs/ORIGINAL_QUIRKS.md)) |
 | Writing the files (`tests/parity/sink_files.sh`): many files, name collisions, empty entries, a full disk; 4 codecs, single and `-p4` | 28/28 identical (2026-09-23); a 3000-file archive extracts whole on Windows 10. `-forceout` over a parallel container still differs; there the original's own result varies run to run |
-| Fuzzing, ASan + UBSan, corrupt and non-archive inputs | 2242 inputs: 0 sanitizer findings, 0 timeouts, 0 signals; 31 end in the reproduced `Internal error` exit (255) (2026-09-23) |
+| Fuzzing on damaged archives, 64- and 32-bit builds, each case in a sandbox | about 13 000 inputs under ASan + UBSan and 304 under ThreadSanitizer: no invalid memory access and no data race. The campaign found two signed overflows and three ways for a forged size to claim gigabytes, all fixed; on the fixed code 1064 inputs under ASan + UBSan, 96 under ThreadSanitizer and 565 forged tables and windows gave no finding, with a peak of 487 MiB (2026-12-23) |
 | Console (`tests/parity/`) | 35-case CLI matrix: two known differences, `argv[0]` in the usage line and a progress interleaving (v0.15.1-pre); `a` and `s` at four budgets × three codecs identical (v0.15.0-pre); banner core count and `Threads:` identical (v0.15.3-pre) |
 
 ### Encode
@@ -61,8 +61,8 @@ its own `a` on the same inputs with the same switches (`-t1`) is the reference, 
 | what | result |
 |---|---|
 | Encode oracle (`tests/encode/oracle.sh`): all eight compressors; the `-s`, `-r`, `-sp`, `-x`, `-pN`, checksum and metadata switches; block and piece boundaries; empty, text, random, ELF, audio, image, CRLF, PGN and block-RLE inputs | 135/135 archives byte-identical, 135/135 read back by the other binary in both directions; consoles identical in 129 to 135 of 135 depending on the run (135 on 2026-09-24): extra progress redraws of ours, a different case each time |
-| 45 BMP/TGA/TIFF/PNM images | `-cn`, `-cF`, `-cD` 45/45 (v0.16.0-pre); `-cf`, `-cd`, `-cc` 45/45, `-co` 44/45, `-cO` 43/45 (2026-09-22) |
-| 127 mixed real files | `-co` 126/127, `-cO` 126/127, `-cc` 126/127 (2026-09-23) |
+| 45 BMP/TGA/TIFF/PNM images, at `-t1` | `-cn`, `-cf`, `-cF`, `-cd`, `-cD`, `-cc` 45/45; `-co`, `-cO` 44/45; the original extracts all 360 archives back to the source (2026-12-23) |
+| 127 mixed real files, at `-t1` | `-co`, `-cO`, `-cc` 126/126; the 127th has `[1]` in its name, which the original does not archive under that name (2026-12-23) |
 | 294 corpus files at `-m4m`; 45 groups of four consecutive corpus files | `-co`, `-cO`, `-cc` 294 each at `-t1`, `-t2` and `-t8`, 0 declined (v0.18.2-pre, 2026-12-03; v0.18.1: `-co` 290/289/289, `-cO` 290/291/291); groups 45/44/45 of 45 (last measured at v0.15.2-pre) |
 | Multi-file archives of real size: five shapes, from two 3 MB files to an 18-file tree, × 8 codecs (`tests/encode/multifile_sizes.sh`) | 40/40 byte-identical at `-t1` and read by the original, which also reads the default-thread-count archives (2026-09-23) |
 | A folder of 3977 small files (19.9 MB), `a -r` (`-pN` split, reader stops at file ends, read-ahead thread, permission runs: [quirks 82, 84](docs/ORIGINAL_QUIRKS.md)) | all eight codecs at `-p4 -t1` (both Linux builds) and `-p1 -t1` (x64) byte-identical; `-cc` also at `-t2` and `-t8 -nm`; v0.18.2-pre: 0/8 at `-p4`. Not yet: `-cO` above one thread (about 3 KB of 2.9 MB, in the threaded compressor) (v0.18.3-pre, 2026-12-04) |
@@ -127,17 +127,12 @@ tables: [Performance](https://github.com/YadeWira/nanozip-re/wiki/Performance). 
 
 ### Known limits
 
-- **A few `-co`/`-cO`/`-cc` archives are not the original's bytes** (counts above); the ones checked
-  round-trip. Three traced cases (`i19_lighthouse_rgb48.ppm`, `150_menu.tbk_` at `-m4m`, the 16 MB
-  fixture's last block) are [quirk 72](docs/ORIGINAL_QUIRKS.md): the original keeps param14's hash tables
-  in the block buffer's tail, so each pass starts on the last one's leftovers; partial emulation does not
-  converge, so it is left unreproduced on purpose. `i36_fax2d.tif` under `-cO` is the same class, traced
-  2026-10-15: a watchpoint caught the original's param14 (`FUN_080bb3a0`) writing into the memory its
-  `-cO` parser's tree lives in, so the parser's walk stops at a link that ours still follows.
-  `089_SERVICES.PLA_` (its one difference is in its only param14 block) and `157_sp1ainet.tbk_` (two
-  param14 blocks, not traced further) are left with them. `081_AWSOFTWA.PLA_` is byte-identical since
-  2026-10-15 ([quirk 75](docs/ORIGINAL_QUIRKS.md)). The 126 readable files of the mixed corpus are all
-  byte-identical under `-co`, `-cO` and `-cc` (the 127th, a name containing `[1]`, is not compared).
+- **A few `-co`/`-cO` archives are not the original's bytes**; the ones checked round-trip, through the
+  original too. At `-t1`, of the files measured on 2026-12-23, one is left: `i19_lighthouse_rgb48.ppm`,
+  under both. The other cases listed here before (`150_menu.tbk_`, `089_SERVICES.PLA_`,
+  `157_sp1ainet.tbk_`, `i36_fax2d.tif`) are byte-identical now: v0.18.2-pre began to reproduce the
+  memory pool the original never clears between blocks ([quirk 72](docs/ORIGINAL_QUIRKS.md)). Above one thread the
+  original's own `-co` archive of a large input changes from run to run, so there is nothing to match.
 - **The stored LZ block form** (the raw block the original writes when its LZ engine cannot shrink
   one) is written since v0.17.3-pre; before, `-co` declined the inputs that need it
   (a 12 MB folder of 21 corpus files, an 8 MB slice of real data). Up to v0.17.2-pre this port also
