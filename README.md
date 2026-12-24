@@ -300,6 +300,11 @@ release package reads back, all eight methods compress and extract identically, 
 the same bytes the Vista-only build writes. The 64-bit `.exe` keeps subsystem 6.00. Both import only
 `kernel32.dll` and `msvcrt.dll`. Linux builds have no such floor.
 
+**macOS: theoretical support only, untested.** The code is meant to be portable C++17, but it has never
+been compiled or run on macOS, no release ships a macOS binary, and nothing here claims that it works
+there. Expect to have to adapt it: the release command's `-static` is not for macOS, and the memory and
+CPU figures come from Linux's `/proc`. Every result in this file was measured on Linux or Windows.
+
 The 32-bit Windows build is linked `--large-address-aware` (since v0.18.0), as the original's 32-bit
 `nz.exe` is: on 64-bit Windows it gets 4 GB of address space instead of 2, which large `-m` settings
 need (`a -cc -m1500m` ran out of memory before).
