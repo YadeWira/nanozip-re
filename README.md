@@ -24,8 +24,8 @@ messages and switches are identical except where timing makes them unobservable;
 identical *including the alpha's defects*, so the two binaries can be compared on equal terms and
 every difference is a bug on this side. The defects are catalogued in
 [docs/ORIGINAL_QUIRKS.md](docs/ORIGINAL_QUIRKS.md) (86 numbered items), and the maintainer's decision
-(2026-09-24) is that all of them are reproduced; fixes belong to a future separate project. The decode
-phase closed with v0.9.9-pre and the encoder has written all eight methods since v0.15.0-pre; every
+(2026-09-24) is that they are reproduced, with three permanent exceptions (below) and a few others whose reason the catalogue gives; fixes belong to a future separate project. The decode
+phase closed with v0.9.9-pre and the encoder has written eight of the twelve compressor settings since v0.15.0-pre and all of them since v1.0.0-rc1; every
 release before 1.0.0 is a pre-release. The only escape hatches are environment
 variables (`NZ_SAFE=1`, `NZ_STRICT_EXIT=1`), never new switches. Three harmful defects are the permanent exceptions: the extractor never writes
 outside the directory it extracts into (the original follows `../` in a stored name, quirk 29), an
@@ -62,7 +62,7 @@ its own `a` on the same inputs with the same switches (`-t1`) is the reference, 
 | what | result |
 |---|---|
 | Encode oracle (`tests/encode/oracle.sh`): all twelve compressors; the `-s`, `-r`, `-sp`, `-x`, `-pN`, checksum and metadata switches; block and piece boundaries; empty, text, random, ELF, audio, image, CRLF, PGN and block-RLE inputs | 179/179 archives byte-identical, 179/179 read back by the other binary in both directions (2026-12-23); the consoles differ in a few cases, others each run, only in how many times the progress is redrawn |
-| `-cdp`, `-cdP`, `-cDp`, `-cDP` (written since v1.0.0-rc1): 154 mixed corpus files and 89 images and other files | 616/616 and 356/356 archives byte-identical at `-t1`; above one thread the same bytes except where the checksum record falls ([quirk 58](docs/ORIGINAL_QUIRKS.md)) and the original's own race ([quirk 86](docs/ORIGINAL_QUIRKS.md)); a 140 MB text (128 MB window) identical too (2026-12-23) |
+| `-cdp`, `-cdP`, `-cDp`, `-cDP` (written since v1.0.0-rc1): 154 mixed corpus files and 89 images and other files | 616/616 and 356/356 archives byte-identical at `-t1`; above one thread, for a single file, the same bytes except where the checksum record falls and, for several files, how their tables are grouped (both follow the original's timing, [quirk 58](docs/ORIGINAL_QUIRKS.md)), and the original's own race ([quirk 86](docs/ORIGINAL_QUIRKS.md)); a 140 MB text (128 MB window) identical too (2026-12-23) |
 | 45 BMP/TGA/TIFF/PNM images, at `-t1` | `-cn`, `-cf`, `-cF`, `-cd`, `-cD`, `-cc` 45/45; `-co`, `-cO` 44/45; the original extracts all 360 archives back to the source (2026-12-23) |
 | 127 mixed real files, at `-t1` | `-co`, `-cO`, `-cc` 126/126; the 127th has `[1]` in its name, which the original does not archive under that name (2026-12-23) |
 | 294 corpus files at `-m4m`; 45 groups of four consecutive corpus files | `-co`, `-cO`, `-cc` 294 each at `-t1`, `-t2` and `-t8`, 0 declined (`-t1` and `-t8` on v1.0.0-rc1, 2026-12-23; `-t2` on v0.18.2-pre; v0.18.1: `-co` 290/289/289, `-cO` 290/291/291); groups 45/44/45 of 45 (last measured at v0.15.2-pre) |
@@ -129,8 +129,8 @@ tables: [Performance](https://github.com/YadeWira/nanozip-re/wiki/Performance). 
 
 ### Known limits
 
-- **A damaged archive whose first block does not decode**, of a single file: the original leaves an empty file
-  behind, over an existing one too; this port leaves an existing file alone and creates none, except with
+- **A damaged archive whose first block does not decode**, of a single file: the original can leave an empty file
+  behind, over an existing one too (seen on cut archives); this port leaves an existing file alone and creates none, except with
   `-cf`, where it can write the part it decoded.
 - **A few `-co`/`-cO` archives are not the original's bytes**; the ones checked round-trip, through the
   original too. At `-t1`, of the files measured on 2026-12-23, one is left: `i19_lighthouse_rgb48.ppm`,
@@ -174,7 +174,7 @@ tables: [Performance](https://github.com/YadeWira/nanozip-re/wiki/Performance). 
   small `-m`): the archive was right, this port's reader was not (fixed in v0.17.5-pre, see
   `tests/lzpf_ring_laps.sh`).
 - **Threads.** From 8 MB of input `a` splits into worker streams by the original's rule (since
-  v0.17.1-pre: `-cn`, `-cO` and `-cc` keep one compressor unless the input is mostly media files), and
+  v0.17.1-pre: `-cn`, `-cO`, `-cc` and the `p`/`P` variants keep one compressor unless the input is mostly media files), and
   `-pN` asks for N. Without `-pN`, `-t<n>` (capped at the `Threads:` count the original's rule
   derives from the machine) is what sets the automatic split's N, as in the original, so `a -t4` of
   more than 8 MB writes what `a -t1 -p4` writes, not what `a -t1` writes. Since v0.17.5-pre the
